@@ -5,16 +5,18 @@ pub enum Format { Text, Json, Csv }
 
 pub struct Options {
     pub verbose: bool,
+    pub show_all: bool,
     pub format: Format,
     pub command: Vec<str>,
 }
 
 pub struct CliError { pub message: str }
 
-pub const USAGE: str = "usage: tm [-v|--verbose] [--format=text|json|csv] [--] <command> [args...]"
+pub const USAGE: str = "usage: tm [-v|--verbose] [-a|--all] [--format=text|json|csv] [--] <command> [args...]"
 
 pub fn parse_args(args: Vec<str>) -> Options fails { CliError } {
     let verbose: bool = false
+    let show_all: bool = false
     let format: Format = .Text
     let command: Vec<str> = Vec.new()
     let i: u64 = 0
@@ -26,6 +28,9 @@ pub fn parse_args(args: Vec<str>) -> Options fails { CliError } {
             parsing = false
         } else if a == "-v" || a == "--verbose" {
             verbose = true
+            i += 1
+        } else if a == "-a" || a == "--all" {
+            show_all = true
             i += 1
         } else if a == "--format=text" {
             format = .Text
@@ -55,5 +60,5 @@ pub fn parse_args(args: Vec<str>) -> Options fails { CliError } {
     if command.len() == 0 {
         fail CliError { message: "missing command" }
     }
-    Options { verbose, format, command }
+    Options { verbose, show_all, format, command }
 }

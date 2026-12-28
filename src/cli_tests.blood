@@ -23,6 +23,7 @@ test "cli empty and missing command fail" {
 test "cli verbose and command args" {
     let opts = tm.cli.parse_args(["-v", "echo", "-n", "x"])?
     assert opts.verbose
+    assert !opts.show_all
     assert opts.format is .Text
     assert opts.command.len() == 3
     assert opts.command[0] == "echo"
@@ -55,6 +56,20 @@ test "cli invalid options fail" {
     assert !parse_ok(["--bogus", "echo"])
     assert parse_err(["--bogus", "echo"]).len() > 0
     assert !parse_ok(["--format", "echo"])
+}
+
+test "cli all flag" {
+    let opts = tm.cli.parse_args(["-a", "echo"])?
+    assert opts.show_all
+    assert opts.format is .Text
+    let opts2 = tm.cli.parse_args(["--all", "--format=json", "echo"])?
+    assert opts2.show_all
+    assert opts2.format is .Json
+    let opts3 = tm.cli.parse_args(["echo", "--all"])?
+    assert !opts3.show_all
+    assert opts3.command.len() == 2
+    assert opts3.command[1] == "--all"
+    assert tm.cli.USAGE.contains("[-a|--all]")
 }
 
 test "cli last format wins" {
