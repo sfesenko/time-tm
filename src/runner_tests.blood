@@ -62,8 +62,8 @@ test "extract rusage report" {
     assert r.msgs_received == 9
     assert r.signals == 10
     assert r.page_size == 4096
-    assert r.instructions.is_none()
-    assert r.instructions_scope.is_none()
+    assert r.instructions_user.is_none()
+    assert r.instructions_kernel.is_none()
     assert r.runqueue.is_none()
     assert r.gpu.is_none()
     assert r.energy.is_none()

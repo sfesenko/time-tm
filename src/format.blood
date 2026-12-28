@@ -152,15 +152,15 @@ pub fn json_text(r: tm.report.Report) -> str {
     push_json_u64(mut out, "signals", r.signals)
     push_json_u64(mut out, "page_size", r.page_size)
 
-    out.push(",\"instructions\":")
-    if r.instructions is .Some(v) {
+    out.push(",\"instructions_user\":")
+    if r.instructions_user is .Some(v) {
         out.push_u64(v)
     } else {
         out.push("null")
     }
-    out.push(",\"instructions_scope\":")
-    if r.instructions_scope is .Some(scope) {
-        push_json_string(mut out, scope)
+    out.push(",\"instructions_kernel\":")
+    if r.instructions_kernel is .Some(v) {
+        out.push_u64(v)
     } else {
         out.push("null")
     }
@@ -221,7 +221,7 @@ pub fn json_text(r: tm.report.Report) -> str {
     out
 }
 
-const CSV_HEADER: str = "command,exit_status,signal,real_ns,user_ns,sys_ns,cpu_percent,maxrss_kb,minor_faults,major_faults,voluntary_switches,involuntary_switches,swaps,fs_in_blocks,fs_out_blocks,msgs_sent,msgs_received,signals,page_size,instructions,instructions_scope,runqueue_wait_ns,runqueue_sampled,gpu_engine_render_ns,gpu_engine_copy_ns,gpu_engine_video_ns,gpu_engine_video_enhance_ns,gpu_engine_compute_ns,gpu_engine_other_ns,gpu_sampled,energy_pkg_joules,energy_scope"
+const CSV_HEADER: str = "command,exit_status,signal,real_ns,user_ns,sys_ns,cpu_percent,maxrss_kb,minor_faults,major_faults,voluntary_switches,involuntary_switches,swaps,fs_in_blocks,fs_out_blocks,msgs_sent,msgs_received,signals,page_size,instructions_user,instructions_kernel,runqueue_wait_ns,runqueue_sampled,gpu_engine_render_ns,gpu_engine_copy_ns,gpu_engine_video_ns,gpu_engine_video_enhance_ns,gpu_engine_compute_ns,gpu_engine_other_ns,gpu_sampled,energy_pkg_joules,energy_scope"
 
 fn push_csv_u64(mut out: str, v: u64) {
     out.push_u64(v)
@@ -263,11 +263,8 @@ pub fn csv_text(r: tm.report.Report) -> str {
     push_csv_u64(mut out, r.msgs_received)
     push_csv_u64(mut out, r.signals)
     push_csv_u64(mut out, r.page_size)
-    push_csv_opt_u64(mut out, r.instructions)
-    if r.instructions_scope is .Some(scope) {
-        out.push(csv_cell(scope))
-    }
-    out.push(",")
+    push_csv_opt_u64(mut out, r.instructions_user)
+    push_csv_opt_u64(mut out, r.instructions_kernel)
     if r.runqueue is .Some(rq) {
         out.push_u64(rq.wait_ns)
         out.push(",")
@@ -469,14 +466,19 @@ pub fn report_text(r: tm.report.Report) -> str {
     labels.push("maxrss")
     numbers.push(maxrss)
     suffixes.push("MiB")
-    if r.instructions is .Some(v) {
-        if r.instructions_scope is .Some(scope) {
-            let ins = ""
-            push_grouped_u64(mut ins, v)
-            labels.push("instructions")
-            numbers.push(ins)
-            suffixes.push("($scope)")
-        }
+    if r.instructions_user is .Some(v) {
+        let ins = ""
+        push_grouped_u64(mut ins, v)
+        labels.push("instructions user")
+        numbers.push(ins)
+        suffixes.push("")
+    }
+    if r.instructions_kernel is .Some(v) {
+        let ins = ""
+        push_grouped_u64(mut ins, v)
+        labels.push("instructions kernel")
+        numbers.push(ins)
+        suffixes.push("")
     }
     if r.runqueue is .Some(rq) {
         let (rq_num, rq_unit) = duration_parts(rq.wait_ns)
@@ -536,8 +538,10 @@ pub fn report_text(r: tm.report.Report) -> str {
             num_pad -= 1
         }
         out.push(numbers[i])
-        out.push(" ")
-        out.push(suffixes[i])
+        if suffixes[i].len() > 0 {
+            out.push(" ")
+            out.push(suffixes[i])
+        }
         i += 1
     }
     out
@@ -601,14 +605,13 @@ pub fn verbose_text(r: tm.report.Report) -> str {
     push_verbose_u64_row(mut out, "Page size (bytes)", r.page_size)
     push_verbose_u64_row(mut out, "Exit status", r.exit_status.to_u64())
 
-    if r.instructions is .Some(v) {
-        if r.instructions_scope is .Some(scope) {
-            out.push("\n\tInstructions: ")
-            out.push_u64(v)
-            out.push(" (scope: ")
-            out.push(scope)
-            out.push(")")
-        }
+    if r.instructions_user is .Some(v) {
+        out.push("\n\tInstructions (user): ")
+        out.push_u64(v)
+    }
+    if r.instructions_kernel is .Some(v) {
+        out.push("\n\tInstructions (kernel): ")
+        out.push_u64(v)
     }
     if r.gpu is .Some(g) {
         let keys: Vec<str> = g.engine_busy_ns.keys()

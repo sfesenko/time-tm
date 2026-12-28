@@ -50,11 +50,11 @@ class TmAcceptance(unittest.TestCase):
         self.assertGreaterEqual(report["sys_ns"], 0)
         self.assertGreater(report["maxrss_kb"], 0)
         self.assertEqual(report["page_size"], os.sysconf("SC_PAGE_SIZE"))
-        if report["instructions"] is None:
-            self.assertIsNone(report["instructions_scope"])
-        else:
-            self.assertGreater(report["instructions"], 0)
-            self.assertIn(report["instructions_scope"], ("all", "user"))
+        self.assertNotIn("instructions_scope", report)
+        for key in ("instructions_user", "instructions_kernel"):
+            if report[key] is not None:
+                self.assertIsInstance(report[key], int)
+                self.assertGreater(report[key], 0)
         self._check_runqueue(report["runqueue"])
         gpu = report["gpu"]
         if gpu is not None:
@@ -174,9 +174,9 @@ class TmAcceptance(unittest.TestCase):
             "s = 0\nfor i in range(500000): s += i\n",
         ]
 
-    def _perf_stat(self, perf, cmd):
+    def _perf_stat(self, perf, cmd, event="instructions"):
         proc = subprocess.run(
-            [perf, "stat", "-x,", "-e", "instructions", "--", *cmd],
+            [perf, "stat", "-x,", "-e", event, "--", *cmd],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=30,
@@ -185,31 +185,45 @@ class TmAcceptance(unittest.TestCase):
             return None
         for line in proc.stderr.decode("utf-8", "replace").splitlines():
             parts = line.split(",")
-            if len(parts) >= 3 and parts[2].strip() == "instructions":
+            if len(parts) >= 3 and parts[2].strip() == event:
                 try:
                     return int(parts[0].strip().replace(" ", ""))
                 except ValueError:
                     return None
         return None
 
-    def test_instructions_and_scope(self):
+    def test_instructions_split(self):
         cmd = self._cpu_workload()
         proc = run_tm(["--format=json", "--", *cmd], timeout=30)
         self.assertEqual(proc.returncode, 0)
         report = self.parse_json(proc)
-        instructions = report["instructions"]
-        scope = report["instructions_scope"]
-        if instructions is None:
-            self.assertIsNone(scope)
+        self.assertNotIn("instructions_scope", report)
+        user = report["instructions_user"]
+        kernel = report["instructions_kernel"]
+        if user is None and kernel is None:
             return
-        self.assertGreater(instructions, 0)
-        self.assertIn(scope, ("all", "user"))
+        total = 0
+        if user is not None:
+            self.assertIsInstance(user, int)
+            self.assertGreater(user, 0)
+            total += user
+        if kernel is not None:
+            self.assertIsInstance(kernel, int)
+            self.assertGreater(kernel, 0)
+            total += kernel
+        self.assertGreater(total, 0)
         perf = shutil.which("perf")
         if perf:
-            counted = self._perf_stat(perf, cmd)
+            if user is not None and kernel is not None:
+                event = "instructions"
+            elif user is not None:
+                event = "instructions:u"
+            else:
+                event = "instructions:k"
+            counted = self._perf_stat(perf, cmd, event)
             if counted is not None and counted > 0:
-                self.assertLessEqual(instructions, counted * 5)
-                self.assertLessEqual(counted, instructions * 5)
+                self.assertLessEqual(total, counted * 5)
+                self.assertLessEqual(counted, total * 5)
 
 
     def _wait_tm_ready(self, pid, timeout=2.0):
@@ -526,14 +540,14 @@ class TmAcceptance(unittest.TestCase):
             "cpu_percent", "maxrss_kb", "minor_faults", "major_faults",
             "voluntary_switches", "involuntary_switches", "swaps",
             "fs_in_blocks", "fs_out_blocks", "msgs_sent", "msgs_received",
-            "signals", "page_size", "instructions", "instructions_scope",
+            "signals", "page_size", "instructions_user", "instructions_kernel",
             "runqueue", "gpu", "energy",
         }
         expected_header = (
             "command,exit_status,signal,real_ns,user_ns,sys_ns,cpu_percent,"
             "maxrss_kb,minor_faults,major_faults,voluntary_switches,"
             "involuntary_switches,swaps,fs_in_blocks,fs_out_blocks,msgs_sent,"
-            "msgs_received,signals,page_size,instructions,instructions_scope,"
+            "msgs_received,signals,page_size,instructions_user,instructions_kernel,"
             "runqueue_wait_ns,runqueue_sampled,gpu_engine_render_ns,"
             "gpu_engine_copy_ns,gpu_engine_video_ns,gpu_engine_video_enhance_ns,"
             "gpu_engine_compute_ns,gpu_engine_other_ns,gpu_sampled,"
@@ -560,10 +574,11 @@ class TmAcceptance(unittest.TestCase):
         self.assertIsNone(report["signal"])
         self.assertEqual(report["page_size"], os.sysconf("SC_PAGE_SIZE"))
         self.assertIsInstance(report["cpu_percent"], (int, float))
-        self.assertEqual(report["instructions"] is None, report["instructions_scope"] is None)
-        if report["instructions"] is not None:
-            self.assertGreater(report["instructions"], 0)
-            self.assertIn(report["instructions_scope"], ("all", "user"))
+        self.assertNotIn("instructions_scope", report)
+        for key in ("instructions_user", "instructions_kernel"):
+            if report[key] is not None:
+                self.assertIsInstance(report[key], int)
+                self.assertGreater(report[key], 0)
         rq = report["runqueue"]
         if rq is not None:
             self.assertEqual(set(rq.keys()), {"wait_ns", "sampled"})
@@ -596,10 +611,8 @@ class TmAcceptance(unittest.TestCase):
         self.assertEqual(shlex.split(row[0]), args)
         self.assertEqual(row[1], "0")
         self.assertEqual(row[2], "")
-        self.assertEqual(row[19] == "", row[20] == "")
-        if row[19] != "":
-            self.assertTrue(row[19].isdigit(), row[19])
-            self.assertIn(row[20], ("all", "user"))
+        self.assertTrue(row[19] == "" or row[19].isdigit(), row[19])
+        self.assertTrue(row[20] == "" or row[20].isdigit(), row[20])
         self.assertEqual(row[21] == "", row[22] == "")
         if row[21] != "":
             self.assertTrue(row[21].isdigit(), row[21])
@@ -822,7 +835,12 @@ class TmAcceptance(unittest.TestCase):
             ["real", "user", "sys", "maxrss"],
         )
         self.assertTrue(all(line.startswith("  ") for line in lines), lines)
-        self.assertEqual(len({line.rfind(" ") for line in lines}), 1, lines)
+        numeric_ends = set()
+        for line in lines:
+            m = re.match(r"^  (?P<label>.+?)\s+(?P<num>[0-9][0-9.,]*)(?: .*)?$", line)
+            self.assertIsNotNone(m, line)
+            numeric_ends.add(m.end("num"))
+        self.assertEqual(len(numeric_ends), 1, lines)
         self.assertFalse(any("real" in line and "user" in line for line in lines), lines)
         self.assertFalse(
             any(word in err for word in ("nanos", "micros", "millis", "secs")),
@@ -831,19 +849,24 @@ class TmAcceptance(unittest.TestCase):
 
         heavy = [sys.executable, "-c", "exec('x=0\\nfor i in range(2000000): x+=i')"]
         js = self.parse_json(run_tm(["--format=json", "--", *heavy]))
-        if js["instructions"] is not None and js["instructions"] > 999:
+        counts = [
+            v for v in (js["instructions_user"], js["instructions_kernel"])
+            if v is not None
+        ]
+        if any(v > 999 for v in counts):
             heavy_err = run_tm(["--", *heavy]).stderr.decode("utf-8")
             self.assertIn(header, heavy_err)
             ins_lines = [
                 line
                 for line in heavy_err.split(header, 1)[1].splitlines()
-                if line.startswith("  instructions")
+                if line.startswith("  instructions ")
             ]
-            self.assertEqual(len(ins_lines), 1, ins_lines)
-            self.assertRegex(
-                ins_lines[0],
-                r"^  instructions +[0-9]{1,3}(,[0-9]{3})+( \([a-z]+\))?$",
-            )
+            self.assertGreaterEqual(len(ins_lines), 1, ins_lines)
+            for line in ins_lines:
+                self.assertRegex(
+                    line,
+                    r"^  instructions (user|kernel) +[0-9]{1,3}(,[0-9]{3})*$",
+                )
 
     def test_json_csv_unchanged_by_text_framing(self):
         cmd = ["--", "/bin/true"]

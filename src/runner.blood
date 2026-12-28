@@ -71,8 +71,8 @@ pub fn extract_rusage(
         msgs_received: nonneg(ru.msgrcv),
         signals: nonneg(ru.nsignals),
         page_size,
-        instructions: .None,
-        instructions_scope: .None,
+        instructions_user: .None,
+        instructions_kernel: .None,
         runqueue: .None,
         gpu: .None,
         energy: .None,
@@ -91,7 +91,7 @@ pub fn execute(command: Vec<str>) -> tm.report.Report needs { tm.sys.Sys, std.sy
     } }
 
     let sampler = tm.proc.Sampler.new(sp.pid)
-    let counter = tm.perf.open_instructions(sp.pid)
+    let counters = tm.perf.open_instructions(sp.pid)
     let energy_start = tm.energy.read_energy_snapshot()
     let start_ns = std.perf.now_ns()
     tm.sys.release_child(sp.sync_write)
@@ -103,9 +103,7 @@ pub fn execute(command: Vec<str>) -> tm.report.Report needs { tm.sys.Sys, std.sy
             let _ = tm.sys.reap_blocking(sp.pid, mut ru_fail) catch { tm.sys.SysError { errno: _ } => 0 }
             tm.sys.close_quiet(sp.err_read)
             tm.sys.close_quiet(sp.sig_fd)
-            if counter is .Some(c) {
-                tm.perf.close_counter(c)
-            }
+            tm.perf.close_instructions(counters)
             fail .ExecFailed { command: command[0].clone(), errno: e }
         }
     }
@@ -122,9 +120,7 @@ pub fn execute(command: Vec<str>) -> tm.report.Report needs { tm.sys.Sys, std.sy
         }
         .Failed { errno: e } => {
             tm.sys.close_quiet(sp.sig_fd)
-            if counter is .Some(c) {
-                tm.perf.close_counter(c)
-            }
+            tm.perf.close_instructions(counters)
             fail .Wrapper { message: errno_text(e) }
         }
         .Running => {
@@ -140,9 +136,7 @@ pub fn execute(command: Vec<str>) -> tm.report.Report needs { tm.sys.Sys, std.sy
             }
             .Failed { errno: e } => {
                 tm.sys.close_quiet(sp.sig_fd)
-                if counter is .Some(c) {
-                    tm.perf.close_counter(c)
-                }
+                tm.perf.close_instructions(counters)
                 fail .Wrapper { message: errno_text(e) }
             }
             .Running => {
@@ -185,20 +179,25 @@ pub fn execute(command: Vec<str>) -> tm.report.Report needs { tm.sys.Sys, std.sy
         }
     }
     let sampled = sampler.finish()
-    let instructions: Option<u64> = .None
-    let scope: Option<str> = .None
-    if counter is .Some(c) {
-        let got = tm.perf.read_instructions(c.fd)
-        if got is .Some(v) {
-            instructions = .Some(v)
-            scope = .Some(tm.perf.scope_name(c.scope))
+    let instructions_user: Option<u64> = .None
+    let instructions_kernel: Option<u64> = .None
+    if counters.user is .Some(u) {
+        let got_u = tm.perf.read_instructions(u.fd)
+        if got_u is .Some(v) {
+            instructions_user = .Some(v)
         }
-        tm.perf.close_counter(c)
     }
+    if counters.kernel is .Some(k) {
+        let got_k = tm.perf.read_instructions(k.fd)
+        if got_k is .Some(v) {
+            instructions_kernel = .Some(v)
+        }
+    }
+    tm.perf.close_instructions(counters)
     tm.sys.close_quiet(sp.sig_fd)
     let report = extract_rusage(command, real_ns, status, ru, tm.sys.page_size())
-    report.instructions = instructions
-    report.instructions_scope = scope
+    report.instructions_user = instructions_user
+    report.instructions_kernel = instructions_kernel
     report.runqueue = sampled.runqueue
     report.gpu = sampled.gpu
     report.energy = energy

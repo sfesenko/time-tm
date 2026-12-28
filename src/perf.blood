@@ -1,51 +1,63 @@
 namespace tm.perf
 
 @derive(Copy)
-pub enum PerfScope { All, User }
+pub enum PerfScope { User, Kernel }
 @derive(Copy)
 pub enum OpenAttempt { Opened { fd: i32 }, Denied, Failed }
 @derive(Copy)
 pub struct PerfCounter { pub fd: i32, pub scope: PerfScope }
+pub struct InstructionCounters {
+    pub user: Option<PerfCounter>,
+    pub kernel: Option<PerfCounter>,
+}
 
 const SYS_PERF_EVENT_OPEN: i64 = 298
 const PERF_FLAG_FD_CLOEXEC: i32 = 8
 const ATTR_TYPE_HARDWARE: u32 = 0
 const ATTR_SIZE: u32 = 128
 const CONFIG_INSTRUCTIONS: u64 = 1
-const FLAGS_ALL: u64 = 4098
 const FLAGS_USER: u64 = 4194
+const FLAGS_KERNEL: u64 = 4178
 
 pub fn perf_attr(scope: PerfScope) -> [u8; 128] {
     let attr: [u8; 128] = [0; 128]
     std.bytes.store_u32_le_slice(mut attr, 0, ATTR_TYPE_HARDWARE)
     std.bytes.store_u32_le_slice(mut attr, 4, ATTR_SIZE)
     std.bytes.store_u64_le_slice(mut attr, 8, CONFIG_INSTRUCTIONS)
-    let flags = if scope is .User { FLAGS_USER } else { FLAGS_ALL }
+    let flags = if scope is .Kernel { FLAGS_KERNEL } else { FLAGS_USER }
     std.bytes.store_u64_le_slice(mut attr, 40, flags)
     attr
 }
 
 pub fn scope_name(scope: PerfScope) -> str {
-    if scope is .User { "user" } else { "all" }
+    if scope is .Kernel { "kernel" } else { "user" }
 }
 
 pub fn open_instructions_with(
     child_pid: i32,
     opener: (PerfScope) -> OpenAttempt,
-) -> Option<PerfCounter> {
+) -> InstructionCounters {
     let _ = child_pid
-    match opener(.All) {
-        .Opened { fd } => return .Some(PerfCounter { fd, scope: .All }),
-        .Failed => return .None,
-        .Denied => {}
-    }
+    let user: Option<PerfCounter> = .None
     match opener(.User) {
-        .Opened { fd } => .Some(PerfCounter { fd, scope: .User }),
-        _ => .None,
+        .Opened { fd } => {
+            user = .Some(PerfCounter { fd, scope: .User })
+        }
+        .Denied => {}
+        .Failed => {}
     }
+    let kernel: Option<PerfCounter> = .None
+    match opener(.Kernel) {
+        .Opened { fd } => {
+            kernel = .Some(PerfCounter { fd, scope: .Kernel })
+        }
+        .Denied => {}
+        .Failed => {}
+    }
+    InstructionCounters { user, kernel }
 }
 
-pub fn open_instructions(child_pid: i32) -> Option<PerfCounter> needs { tm.sys.Sys } {
+pub fn open_instructions(child_pid: i32) -> InstructionCounters needs { tm.sys.Sys } {
     open_instructions_with(child_pid) { scope => {
         let attr = perf_attr(scope)
         let attempt: OpenAttempt = .Failed
@@ -87,4 +99,13 @@ pub fn read_instructions(fd: i32) -> Option<u64> needs { tm.sys.Sys } {
 
 pub fn close_counter(c: PerfCounter) needs { tm.sys.Sys } {
     tm.sys.close_quiet(c.fd)
+}
+
+pub fn close_instructions(c: InstructionCounters) needs { tm.sys.Sys } {
+    if c.user is .Some(u) {
+        close_counter(u)
+    }
+    if c.kernel is .Some(k) {
+        close_counter(k)
+    }
 }

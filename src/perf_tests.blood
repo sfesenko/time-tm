@@ -1,77 +1,85 @@
 namespace tm.perf_tests
 
 test "perf attr golden" {
-    let a = tm.perf.perf_attr(.All)
-    assert a.len() == 128
-    assert std.bytes.load_u32_le(a, 0) == 0
-    assert std.bytes.load_u32_le(a, 4) == 128
-    assert std.bytes.load_u64_le(a, 8) == 1
-    assert std.bytes.load_u64_le(a, 40) == 4098
     let u = tm.perf.perf_attr(.User)
     assert u.len() == 128
     assert std.bytes.load_u32_le(u, 0) == 0
     assert std.bytes.load_u32_le(u, 4) == 128
     assert std.bytes.load_u64_le(u, 8) == 1
     assert std.bytes.load_u64_le(u, 40) == 4194
+    let k = tm.perf.perf_attr(.Kernel)
+    assert k.len() == 128
+    assert std.bytes.load_u32_le(k, 0) == 0
+    assert std.bytes.load_u32_le(k, 4) == 128
+    assert std.bytes.load_u64_le(k, 8) == 1
+    assert std.bytes.load_u64_le(k, 40) == 4178
 }
 
 test "perf scope names" {
-    assert tm.perf.scope_name(.All) == "all"
     assert tm.perf.scope_name(.User) == "user"
+    assert tm.perf.scope_name(.Kernel) == "kernel"
 }
 
-test "perf open retries and scopes" {
+test "perf opens user and kernel independently" {
     let calls: Vec<str> = Vec.new()
-    let got = tm.perf.open_instructions_with(123) { scope => {
+    let both = tm.perf.open_instructions_with(123) { scope => {
         calls.push(tm.perf.scope_name(scope))
-        .Opened { fd: 11 }
+        if scope is .User { .Opened { fd: 11 } } else { .Opened { fd: 12 } }
     } }
-    assert calls.len() == 1
-    assert calls[0] == "all"
-    match got {
+    assert calls.len() == 2
+    assert calls[0] == "user"
+    assert calls[1] == "kernel"
+    match both.user {
         .Some(c) => {
             assert c.fd == 11
-            assert c.scope is .All
+            assert c.scope is .User
+        }
+        .None => assert false
+    }
+    match both.kernel {
+        .Some(c) => {
+            assert c.fd == 12
+            assert c.scope is .Kernel
         }
         .None => assert false
     }
 
     let calls2: Vec<str> = Vec.new()
-    let got2 = tm.perf.open_instructions_with(123) { scope => {
+    let user_only = tm.perf.open_instructions_with(123) { scope => {
         calls2.push(tm.perf.scope_name(scope))
-        if scope is .All {
-            .Denied
-        } else {
-            .Opened { fd: 12 }
-        }
+        if scope is .User { .Opened { fd: 21 } } else { .Denied }
     } }
     assert calls2.len() == 2
-    assert calls2[0] == "all"
-    assert calls2[1] == "user"
-    match got2 {
+    assert calls2[0] == "user"
+    assert calls2[1] == "kernel"
+    assert user_only.user.is_some()
+    assert user_only.kernel.is_none()
+
+    let calls3: Vec<str> = Vec.new()
+    let kernel_only = tm.perf.open_instructions_with(123) { scope => {
+        calls3.push(tm.perf.scope_name(scope))
+        if scope is .User { .Denied } else { .Opened { fd: 31 } }
+    } }
+    assert calls3.len() == 2
+    assert calls3[0] == "user"
+    assert calls3[1] == "kernel"
+    assert kernel_only.user.is_none()
+    match kernel_only.kernel {
         .Some(c) => {
-            assert c.fd == 12
-            assert c.scope is .User
+            assert c.fd == 31
+            assert c.scope is .Kernel
         }
         .None => assert false
     }
 
-    let calls3: Vec<str> = Vec.new()
-    let got3 = tm.perf.open_instructions_with(123) { scope => {
-        calls3.push(tm.perf.scope_name(scope))
-        .Denied
-    } }
-    assert calls3.len() == 2
-    assert calls3[0] == "all"
-    assert calls3[1] == "user"
-    assert got3.is_none()
-
     let calls4: Vec<str> = Vec.new()
-    let got4 = tm.perf.open_instructions_with(123) { scope => {
+    let none = tm.perf.open_instructions_with(123) { scope => {
         calls4.push(tm.perf.scope_name(scope))
         .Failed
     } }
-    assert calls4.len() == 1
-    assert calls4[0] == "all"
-    assert got4.is_none()
+    assert calls4.len() == 2
+    assert calls4[0] == "user"
+    assert calls4[1] == "kernel"
+    assert none.user.is_none()
+    assert none.kernel.is_none()
 }
