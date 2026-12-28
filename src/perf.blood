@@ -6,6 +6,7 @@ pub enum PerfScope { User, Kernel }
 pub enum OpenAttempt { Opened { fd: i32 }, Denied, Failed }
 @derive(Copy)
 pub struct PerfCounter { pub fd: i32, pub scope: PerfScope }
+@derive(Copy)
 pub struct InstructionCounters {
     pub user: Option<PerfCounter>,
     pub kernel: Option<PerfCounter>,
@@ -16,8 +17,8 @@ const PERF_FLAG_FD_CLOEXEC: i32 = 8
 const ATTR_TYPE_HARDWARE: u32 = 0
 const ATTR_SIZE: u32 = 128
 const CONFIG_INSTRUCTIONS: u64 = 1
-const FLAGS_USER: u64 = 4194
-const FLAGS_KERNEL: u64 = 4178
+const FLAGS_USER: u64 = 4195
+const FLAGS_KERNEL: u64 = 4179
 
 pub fn perf_attr(scope: PerfScope) -> [u8; 128] {
     let attr: [u8; 128] = [0; 128]

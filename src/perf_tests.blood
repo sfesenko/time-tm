@@ -6,13 +6,13 @@ test "perf attr golden" {
     assert std.bytes.load_u32_le(u, 0) == 0
     assert std.bytes.load_u32_le(u, 4) == 128
     assert std.bytes.load_u64_le(u, 8) == 1
-    assert std.bytes.load_u64_le(u, 40) == 4194
+    assert std.bytes.load_u64_le(u, 40) == 4195
     let k = tm.perf.perf_attr(.Kernel)
     assert k.len() == 128
     assert std.bytes.load_u32_le(k, 0) == 0
     assert std.bytes.load_u32_le(k, 4) == 128
     assert std.bytes.load_u64_le(k, 8) == 1
-    assert std.bytes.load_u64_le(k, 40) == 4178
+    assert std.bytes.load_u64_le(k, 40) == 4179
 }
 
 test "perf scope names" {

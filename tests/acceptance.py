@@ -226,6 +226,118 @@ class TmAcceptance(unittest.TestCase):
                 self.assertLessEqual(counted, total * 5)
 
 
+    def test_program_instructions_exclude_wrapper_prologue(self):
+        assembler = shutil.which("as")
+        linker = shutil.which("ld")
+        if not assembler or not linker:
+            self.skipTest("as/ld not available")
+        source = (
+            ".global _start\n"
+            ".text\n"
+            "_start:\n"
+            "    xor %edi, %edi\n"
+            "    push $60\n"
+            "    pop %rax\n"
+            "    syscall\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            asm_path = os.path.join(tmp, "tiny.s")
+            obj_path = os.path.join(tmp, "tiny.o")
+            exe_path = os.path.join(tmp, "tiny")
+            with open(asm_path, "w", encoding="utf-8") as f:
+                f.write(source)
+            subprocess.run(
+                [assembler, "-o", obj_path, asm_path],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            subprocess.run(
+                [linker, "-o", exe_path, obj_path],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            proc = run_tm(["--format=json", "--", exe_path])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = self.parse_json(proc)
+            if report["instructions_user"] is None:
+                self.skipTest("perf user instructions unavailable")
+            self.assertGreater(report["instructions_user"], 0)
+            self.assertLessEqual(report["instructions_user"], 10)
+            if report["instructions_kernel"] is not None:
+                self.assertGreater(report["instructions_kernel"], 0)
+
+    def test_all_flag_all_formats(self):
+        cmd = ["/bin/sh", "-c", "exit 0"]
+
+        plain_json = self.parse_json(run_tm(["--format=json", "--", *cmd]))
+        self.assertNotIn("cpu_all_ns", plain_json)
+        self.assertNotIn("instructions_all", plain_json)
+        self.assertNotIn("instructions_scope", plain_json)
+
+        all_json = self.parse_json(run_tm(["--all", "--format=json", "--", *cmd]))
+        user = all_json["instructions_user"]
+        kernel = all_json["instructions_kernel"]
+        self.assertIn("cpu_all_ns", all_json)
+        self.assertIn("instructions_all", all_json)
+        self.assertEqual(all_json["cpu_all_ns"], all_json["user_ns"] + all_json["sys_ns"])
+        if user is not None and kernel is not None:
+            self.assertEqual(all_json["instructions_all"], user + kernel)
+        else:
+            self.assertIsNone(all_json["instructions_all"])
+
+        plain_csv = run_tm(["--format=csv", "--", *cmd])
+        self.assertEqual(plain_csv.returncode, 0)
+        plain_rows = list(csv.reader(io.StringIO(plain_csv.stderr.decode("utf-8"))))
+        self.assertEqual(len(plain_rows), 2)
+        self.assertEqual(len(plain_rows[0]), 32)
+        self.assertEqual(len(plain_rows[1]), 32)
+        self.assertNotIn("cpu_all_ns", plain_rows[0])
+        self.assertNotIn("instructions_all", plain_rows[0])
+
+        all_csv = run_tm(["--all", "--format=csv", "--", *cmd])
+        self.assertEqual(all_csv.returncode, 0)
+        all_rows = list(csv.reader(io.StringIO(all_csv.stderr.decode("utf-8"))))
+        self.assertEqual(len(all_rows), 2)
+        self.assertEqual(len(all_rows[0]), 34)
+        self.assertEqual(len(all_rows[1]), 34)
+        self.assertEqual(all_rows[0][6], "cpu_all_ns")
+        self.assertEqual(all_rows[0][22], "instructions_all")
+        self.assertEqual(
+            all_rows[1][6],
+            str(int(all_rows[1][4]) + int(all_rows[1][5])),
+        )
+        if all_rows[1][20] != "" and all_rows[1][21] != "":
+            self.assertEqual(
+                all_rows[1][22],
+                str(int(all_rows[1][20]) + int(all_rows[1][21])),
+            )
+        else:
+            self.assertEqual(all_rows[1][22], "")
+
+        plain_text = run_tm(["--", *cmd]).stderr.decode("utf-8")
+        self.assertNotIn("\n  all ", plain_text)
+        self.assertNotIn("instructions all", plain_text)
+        all_text = run_tm(["--all", "--", *cmd]).stderr.decode("utf-8")
+        self.assertIn("\n  all ", all_text)
+        if all_json["instructions_all"] is not None:
+            self.assertIn("instructions all", all_text)
+        else:
+            self.assertNotIn("instructions all", all_text)
+
+        plain_verbose = run_tm(["-v", "--", *cmd]).stderr.decode("utf-8")
+        self.assertNotIn("CPU time (all)", plain_verbose)
+        self.assertNotIn("Instructions (all)", plain_verbose)
+        all_verbose = run_tm(["-v", "--all", "--", *cmd]).stderr.decode("utf-8")
+        self.assertIn("CPU time (all) (seconds): ", all_verbose)
+        if all_json["instructions_all"] is not None:
+            self.assertIn("Instructions (all): ", all_verbose)
+        else:
+            self.assertNotIn("Instructions (all)", all_verbose)
+        if user is not None:
+            self.assertIn("Instructions (user): ", all_verbose)
+        if kernel is not None:
+            self.assertIn("Instructions (kernel): ", all_verbose)
+
     def _wait_tm_ready(self, pid, timeout=2.0):
         want = (
             (1 << (signal.SIGINT - 1))

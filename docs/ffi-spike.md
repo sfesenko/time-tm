@@ -23,9 +23,10 @@ primitives are pure Blood `extern service Sys` declarations in `src/sys.blood`.
 - `perf_event_attr`: kernel struct is 176 bytes here; we pass `size = 128` (oldest supported prefix). Fields: `type@0 = 0` (`PERF_TYPE_HARDWARE`, u32), `size@4 = 128` (u32), `config@8 = 1` (`PERF_COUNT_HW_INSTRUCTIONS`, u64), flags word `@40` (u64):
   - `inherit` bit 1 = `0x2`
   - `enable_on_exec` bit 12 = `0x1000`
-  - `"all"` scope = `inherit | enable_on_exec = 4098`
-  - `exclude_kernel` bit 5 = `0x20`, `exclude_hv` bit 6 = `0x40`
-  - `"user"` retry = `4098 | 0x60 = 4194`
+  - `disabled` bit 0 = `0x1` (required for `enable_on_exec` to start counting at exec)
+  - base flags = `disabled | inherit | enable_on_exec = 4099`
+  - `exclude_kernel` bit 5 = `0x20`, `exclude_hv` bit 6 = `0x40`; user-only = `4099 | 0x60 = 4195`
+  - `exclude_user` bit 4 = `0x10`; kernel-only = `4099 | 0x50 = 4179`
 - `perf_event_open` syscall number = 298; flags = `PERF_FLAG_FD_CLOEXEC = 8`.
 - Signal numbers: `SIGINT=2`, `SIGPIPE=13`, `SIGTERM=15`, `SIGCHLD=17`; mask bits `1<<(sig-1)`.
 - `SFD_CLOEXEC = O_CLOEXEC = 524288`, `SFD_NONBLOCK = O_NONBLOCK = 2048`, `WNOHANG=1`, `POLLIN=1`, `_SC_PAGESIZE=30` (4096 bytes on this host).
@@ -33,18 +34,17 @@ primitives are pure Blood `extern service Sys` declarations in `src/sys.blood`.
 
 ## Perf evaluation
 
-- The spike opened `perf_event_open` on the held child while running as uid 0
-  on the dev box; the first open with flags 4098 returned a valid fd, and
-  reading 8 bytes after `wait4` reap and before `close` returned 8 bytes with
-  a non-zero `u64` count. **Read-after-reap is final**; no pre-reap read needed.
-  The unprivileged user-scope fallback path is unit-tested at the `perf.blood`
-  layer, not live-validated on this box.
+- The implementation opens two hardware instruction events on the held child:
+  user-only (flags `4195`) and kernel-only (flags `4179`), then reads 8 bytes
+  from each after `wait4` reap and before `close`. **Read-after-reap is final**;
+  no pre-reap read needed. On this host (`perf_event_paranoid=1`) both counters
+  open and report live.
 - Attr zeroing is a 128-byte `[0; 128]` array written with little-endian
   stores; passing it as `@ptr mut attr` to the fixed-arity `syscall`
   declaration works.
-- Permission fallback (`EACCES=13`/`EPERM=1` -> retry with flags 4194) is
-  unit-tested at the `perf.blood` layer in Task 5; this spike records the
-  successful first-open path on the dev box.
+- Independent open/failure behavior (including `EACCES=13`/`EPERM=1` on either
+  counter) is unit-tested at the `perf.blood` layer; failures make only that
+  counter unavailable, and `instructions_all` is unavailable unless both exist.
 
 ## Signal-fd details
 
@@ -69,8 +69,8 @@ primitives are pure Blood `extern service Sys` declarations in `src/sys.blood`.
 
 ## Run evidence
 
-- Final gate: `blood test` -> `passed=62 failed=0 skipped=0 refused=0`
+- Final gate: `blood test` -> `passed=68 failed=0 skipped=0 refused=0`
 - `blood check` -> `ok: check`
 - `blood lint` -> `ok: 0 lint findings`
 - `blood build tm.main -o build/tm` -> `ok: built tm.main -> build/tm`
-- `python3 tests/acceptance.py build/tm` -> `Ran 28 tests ... OK`
+- `python3 tests/acceptance.py build/tm` -> `Ran 30 tests ... OK`
