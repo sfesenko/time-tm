@@ -1,0 +1,339 @@
+namespace tm.format_tests
+
+fn base_report() -> tm.report.Report {
+    tm.report.Report {
+        command: ["echo", "hi"],
+        exit_status: 7,
+        signal: .None,
+        real_ns: 15_470_000,
+        user_ns: 13_370_000,
+        sys_ns: 2_080_000,
+        maxrss_kb: 6008,
+        avg_shared_text_kb: 0,
+        avg_unshared_data_kb: 0,
+        avg_stack_kb: 0,
+        avg_total_kb: 0,
+        avg_resident_kb: 0,
+        minor_faults: 10,
+        major_faults: 2,
+        voluntary_switches: 3,
+        involuntary_switches: 4,
+        swaps: 5,
+        fs_in_blocks: 6,
+        fs_out_blocks: 7,
+        msgs_sent: 8,
+        msgs_received: 9,
+        signals: 10,
+        page_size: 4096,
+        instructions: .None,
+        instructions_scope: .None,
+        runqueue: .None,
+        gpu: .None,
+        energy: .None,
+    }
+}
+
+fn full_report() -> tm.report.Report {
+    let m: Map<str, u64> = Map.new()
+    m.insert("video", 400)
+    m.insert("copy", 200)
+    m.insert("render", 100)
+    tm.report.Report {
+        command: ["a", "b\"c\n"],
+        exit_status: 139,
+        signal: .Some(11),
+        real_ns: 15_470_000,
+        user_ns: 13_370_000,
+        sys_ns: 2_080_000,
+        maxrss_kb: 6008,
+        avg_shared_text_kb: 0,
+        avg_unshared_data_kb: 0,
+        avg_stack_kb: 0,
+        avg_total_kb: 0,
+        avg_resident_kb: 0,
+        minor_faults: 10,
+        major_faults: 2,
+        voluntary_switches: 3,
+        involuntary_switches: 4,
+        swaps: 5,
+        fs_in_blocks: 6,
+        fs_out_blocks: 7,
+        msgs_sent: 8,
+        msgs_received: 9,
+        signals: 10,
+        page_size: 4096,
+        instructions: .Some(123456),
+        instructions_scope: .Some("all"),
+        runqueue: .Some(tm.report.RunqueueData { wait_ns: 42, sampled: true }),
+        gpu: .Some(tm.report.GpuData { engine_busy_ns: m, sampled: true }),
+        energy: .Some(tm.report.EnergyData { pkg_joules_uj: 1234567, scope: "package" }),
+    }
+}
+
+const HEADER: str = "command,exit_status,signal,real_ns,user_ns,sys_ns,cpu_percent,maxrss_kb,minor_faults,major_faults,voluntary_switches,involuntary_switches,swaps,fs_in_blocks,fs_out_blocks,msgs_sent,msgs_received,signals,page_size,instructions,instructions_scope,runqueue_wait_ns,runqueue_sampled,gpu_engine_render_ns,gpu_engine_copy_ns,gpu_engine_video_ns,gpu_engine_video_enhance_ns,gpu_engine_compute_ns,gpu_engine_other_ns,gpu_sampled,energy_pkg_joules,energy_scope"
+
+test "json base golden and no average keys" {
+    let out = tm.format.json_text(base_report())
+    let expected = r#"{"command":["echo","hi"],"exit_status":7,"signal":null,"real_ns":15470000,"user_ns":13370000,"sys_ns":2080000,"cpu_percent":99.87,"maxrss_kb":6008,"minor_faults":10,"major_faults":2,"voluntary_switches":3,"involuntary_switches":4,"swaps":5,"fs_in_blocks":6,"fs_out_blocks":7,"msgs_sent":8,"msgs_received":9,"signals":10,"page_size":4096,"instructions":null,"instructions_scope":null,"runqueue":null,"gpu":null,"energy":null}"#
+    assert out == expected
+    assert !out.contains("avg_")
+    assert !out.contains("average")
+}
+
+test "json full golden" {
+    let out = tm.format.json_text(full_report())
+    let expected = r#"{"command":["a","b\"c\n"],"exit_status":139,"signal":11,"real_ns":15470000,"user_ns":13370000,"sys_ns":2080000,"cpu_percent":99.87,"maxrss_kb":6008,"minor_faults":10,"major_faults":2,"voluntary_switches":3,"involuntary_switches":4,"swaps":5,"fs_in_blocks":6,"fs_out_blocks":7,"msgs_sent":8,"msgs_received":9,"signals":10,"page_size":4096,"instructions":123456,"instructions_scope":"all","runqueue":{"wait_ns":42,"sampled":true},"gpu":{"engine_busy_ns":{"copy":200,"render":100,"video":400},"sampled":true},"energy":{"pkg_joules":1.234567,"scope":"package"}}"#
+    assert out == expected
+}
+
+test "json variants" {
+    let r = base_report()
+    r.gpu = .Some(tm.report.GpuData { engine_busy_ns: Map.new(), sampled: true })
+    let empty_gpu = tm.format.json_text(r)
+    assert empty_gpu.contains(r#""gpu":{"engine_busy_ns":{},"sampled":true}"#)
+
+    let r2 = base_report()
+    r2.instructions = .Some(55)
+    r2.instructions_scope = .Some("user")
+    let user = tm.format.json_text(r2)
+    assert user.contains(r#""instructions":55,"instructions_scope":"user""#)
+
+    let cmd: Vec<str> = Vec.new()
+    let weird = "\"\\\t\r"
+    weird.push(std.text.from_scalar(8))
+    weird.push(std.text.from_scalar(12))
+    cmd.push(weird)
+    cmd.push(std.text.from_scalar(1))
+    let r3 = base_report()
+    r3.command = cmd
+    let escaped = tm.format.json_text(r3)
+    assert escaped.starts_with(r#"{"command":["\"\\\t\r\b\f","\u0001"],"exit_status":7"#)
+}
+
+test "shell quoting" {
+    assert tm.format.shell_quote("echo") == "echo"
+    assert tm.format.shell_quote("a,b") == "a,b"
+    assert tm.format.shell_quote("a@%+=:,./-") == "a@%+=:,./-"
+    assert tm.format.shell_quote("a b") == "'a b'"
+    assert tm.format.shell_quote("c\"d") == "'c\"d'"
+    assert tm.format.shell_quote("it's") == "'it'\\''s'"
+    assert tm.format.shell_quote("") == "''"
+    assert tm.format.shell_quote("line\nbreak") == "'line\nbreak'"
+}
+
+test "shell join and csv two layer quoting" {
+    let args: Vec<str> = ["echo", "a,b", "c\"d", "line\nbreak", "it's", ""]
+    let joined = tm.format.shell_join(args)
+    assert joined == "echo a,b 'c\"d' 'line\nbreak' 'it'\\''s' ''"
+    let cell = tm.format.csv_cell(joined)
+    assert cell == "\"echo a,b 'c\"\"d' 'line\nbreak' 'it'\\''s' ''\""
+    assert tm.format.csv_cell("plain") == "plain"
+    assert tm.format.csv_cell("a,b") == "\"a,b\""
+    assert tm.format.csv_cell("a\"b") == "\"a\"\"b\""
+    assert tm.format.csv_cell("a\nb") == "\"a\nb\""
+    assert tm.format.csv_cell("a\rb") == "\"a\rb\""
+
+    let r = base_report()
+    r.command = args
+    let text = tm.format.csv_text(r)
+    let prefix = HEADER.clone()
+    prefix.push("\n")
+    prefix.push(cell)
+    prefix.push(",")
+    assert text.starts_with(prefix)
+    assert text.ends_with(",")
+    assert !text.ends_with("\n")
+}
+
+test "csv header and all unavailable row" {
+    let text = tm.format.csv_text(base_report())
+    let lines = text.lines()
+    assert lines.len() == 2
+    assert lines[0] == HEADER
+    assert lines[0].split(",").len() == 32
+    let cells = lines[1].split(",")
+    assert cells.len() == 32
+    assert cells[0] == "echo hi"
+    assert cells[1] == "7"
+    assert cells[2] == ""
+    assert cells[3] == "15470000"
+    assert cells[6] == "99.87"
+    assert cells[7] == "6008"
+    assert cells[18] == "4096"
+    let i: u64 = 19
+    while i < 32 {
+        assert cells[i] == ""
+        i += 1
+    }
+}
+
+test "csv gpu class cells and availability" {
+    let r = base_report()
+    let m: Map<str, u64> = Map.new()
+    m.insert("render", 5)
+    m.insert("gfx", 7)
+    m.insert("blitter", 2)
+    m.insert("copy", 3)
+    m.insert("dma", 5)
+    m.insert("enc", 1)
+    m.insert("video", 2)
+    m.insert("dec", 3)
+    m.insert("video-enhance", 4)
+    m.insert("compute", 5)
+    m.insert("comp", 6)
+    m.insert("weird", 7)
+    r.gpu = .Some(tm.report.GpuData { engine_busy_ns: m, sampled: true })
+    let lines = tm.format.csv_text(r).lines()
+    let cells = lines[1].split(",")
+    assert cells.len() == 32
+    assert cells[23] == "12"
+    assert cells[24] == "10"
+    assert cells[25] == "6"
+    assert cells[26] == "4"
+    assert cells[27] == "11"
+    assert cells[28] == "7"
+    assert cells[29] == "true"
+    assert cells[30] == ""
+    assert cells[31] == ""
+
+    let r2 = base_report()
+    let m2: Map<str, u64> = Map.new()
+    m2.insert("render", 0)
+    r2.gpu = .Some(tm.report.GpuData { engine_busy_ns: m2, sampled: true })
+    let c2 = tm.format.csv_text(r2).lines()[1].split(",")
+    assert c2[23] == "0"
+    assert c2[24] == ""
+    assert c2[25] == ""
+    assert c2[26] == ""
+    assert c2[27] == ""
+    assert c2[28] == ""
+    assert c2[29] == "true"
+}
+
+test "csv extended fields present" {
+    let r = base_report()
+    r.signal = .Some(11)
+    r.instructions = .Some(123)
+    r.instructions_scope = .Some("all")
+    r.runqueue = .Some(tm.report.RunqueueData { wait_ns: 42, sampled: true })
+    r.energy = .Some(tm.report.EnergyData { pkg_joules_uj: 1234567, scope: "package" })
+    let cells = tm.format.csv_text(r).lines()[1].split(",")
+    assert cells.len() == 32
+    assert cells[2] == "11"
+    assert cells[19] == "123"
+    assert cells[20] == "all"
+    assert cells[21] == "42"
+    assert cells[22] == "true"
+    assert cells[30] == "1.234567"
+    assert cells[31] == "package"
+}
+
+test "human duration goldens" {
+    assert tm.format.human_duration(0) == "0 ns"
+    assert tm.format.human_duration(999) == "999 ns"
+    assert tm.format.human_duration(1_000) == "1.00 us"
+    assert tm.format.human_duration(15_470_000) == "15.47 ms"
+    assert tm.format.human_duration(1_000_000_000) == "1.00 s"
+    assert tm.format.human_duration(65_000_000_000) == "1 min, 5.00 s"
+    assert tm.format.human_duration(119_999_000_000) == "2 min, 0.00 s"
+}
+
+test "human duration carries rounded unit boundaries" {
+    assert tm.format.human_duration(999_994) == "999.99 us"
+    assert tm.format.human_duration(999_995) == "1.00 ms"
+    assert tm.format.human_duration(999_999) == "1.00 ms"
+    assert tm.format.human_duration(999_994_999) == "999.99 ms"
+    assert tm.format.human_duration(999_995_000) == "1.00 s"
+    assert tm.format.human_duration(59_990_000_000) == "59.99 s"
+    assert tm.format.human_duration(59_995_000_000) == "1 min, 0.00 s"
+    assert tm.format.human_duration(59_999_999_999) == "1 min, 0.00 s"
+}
+
+test "report text golden" {
+    let got = tm.format.report_text(base_report())
+    let expected = "\n─── tm ────────────────────────────────────────────\n  real           15.47 ms\n  user           13.37 ms\n  sys             2.08 ms\n  maxrss           5.9 MiB"
+    assert got == expected
+    assert !got.contains("instructions")
+    assert !got.contains("runqueue")
+    assert !got.contains("energy")
+    assert !got.contains("gpu")
+}
+
+test "report text extended rows and grouped integers" {
+    let r = base_report()
+    let m: Map<str, u64> = Map.new()
+    m.insert("render", 12345678900)
+    r.instructions = .Some(56418062)
+    r.instructions_scope = .Some("all")
+    r.runqueue = .Some(tm.report.RunqueueData { wait_ns: 372730000, sampled: true })
+    r.energy = .Some(tm.report.EnergyData { pkg_joules_uj: 420000, scope: "package" })
+    r.gpu = .Some(tm.report.GpuData { engine_busy_ns: m, sampled: true })
+    let got = tm.format.report_text(r)
+    let expected = "\n─── tm ────────────────────────────────────────────\n  real                15.47 ms\n  user                13.37 ms\n  sys                  2.08 ms\n  maxrss                5.9 MiB\n  instructions   56,418,062 (all)\n  runqueue           372.73 ms\n  energy               0.42 J\n  gpu render          12.35 s"
+    assert got == expected
+}
+
+test "report text long gpu label alignment" {
+    let r = base_report()
+    let m: Map<str, u64> = Map.new()
+    m.insert("video-enhance", 1_000_000_000)
+    m.insert("render", 12_350_000_000)
+    r.gpu = .Some(tm.report.GpuData { engine_busy_ns: m, sampled: true })
+    let got = tm.format.report_text(r)
+    let expected = "\n─── tm ────────────────────────────────────────────\n  real              15.47 ms\n  user              13.37 ms\n  sys                2.08 ms\n  maxrss              5.9 MiB\n  gpu render        12.35 s\n  gpu video-enhance  1.00 s"
+    assert got == expected
+}
+
+test "report text grouping boundaries" {
+    let r999 = base_report()
+    r999.instructions = .Some(999)
+    r999.instructions_scope = .Some("all")
+    assert tm.format.report_text(r999).ends_with("  instructions     999 (all)")
+
+    let r1000 = base_report()
+    r1000.instructions = .Some(1000)
+    r1000.instructions_scope = .Some("all")
+    assert tm.format.report_text(r1000).ends_with("  instructions   1,000 (all)")
+
+    let rbig = base_report()
+    rbig.instructions = .Some(1_000_000_007)
+    rbig.instructions_scope = .Some("all")
+    assert tm.format.report_text(rbig).ends_with("  instructions   1,000,000,007 (all)")
+}
+
+test "verbose text golden" {
+    let got = tm.format.verbose_text(base_report())
+    let expected = "\tCommand being timed: \"echo hi\"\n\tUser time (seconds): 0.01\n\tSystem time (seconds): 0.00\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.02\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 6008\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 2\n\tMinor (reclaiming a frame) page faults: 10\n\tVoluntary context switches: 3\n\tInvoluntary context switches: 4\n\tSwaps: 5\n\tFile system inputs: 6\n\tFile system outputs: 7\n\tSocket messages sent: 8\n\tSocket messages received: 9\n\tSignals delivered: 10\n\tPage size (bytes): 4096\n\tExit status: 7"
+    let framed = tm.format.REPORT_HEADER.clone()
+    framed.push(expected)
+    assert got == framed
+    assert !got.contains("Instructions:")
+    assert !got.contains("GPU engine")
+    assert !got.contains("Runqueue wait")
+    assert !got.contains("Package energy")
+}
+
+test "verbose signal and extended rows" {
+    let r = base_report()
+    r.signal = .Some(11)
+    r.exit_status = 139
+    let signaled = tm.format.verbose_text(r)
+    let prefix = tm.format.REPORT_HEADER.clone()
+    prefix.push("Command terminated by signal 11\n\tCommand being timed: \"echo hi\"\n")
+    assert signaled.starts_with(prefix)
+    assert signaled.ends_with("\tExit status: 139")
+
+    let e = base_report()
+    let m: Map<str, u64> = Map.new()
+    m.insert("video", 400)
+    m.insert("render", 100)
+    m.insert("copy", 200)
+    e.instructions = .Some(123456)
+    e.instructions_scope = .Some("all")
+    e.gpu = .Some(tm.report.GpuData { engine_busy_ns: m, sampled: true })
+    e.runqueue = .Some(tm.report.RunqueueData { wait_ns: 42, sampled: true })
+    e.energy = .Some(tm.report.EnergyData { pkg_joules_uj: 1234567, scope: "package" })
+    let extended = tm.format.verbose_text(e)
+    let suffix = "\tExit status: 7\n\tInstructions: 123456 (scope: all)\n\tGPU engine copy time (ns): 200\n\tGPU engine render time (ns): 100\n\tGPU engine video time (ns): 400\n\tRunqueue wait (ns): 42\n\tPackage energy (joules): 1.234567"
+    assert extended.ends_with(suffix)
+}

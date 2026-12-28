@@ -1,0 +1,43 @@
+namespace tm
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { tm.sys.Sys } {
+        if tm.sys.platform_problem() is .Some(message) {
+            std.sys.Stdio.eprintln("tm: $message")
+            return 1
+        }
+        tm.sys.prepare_signals()
+        let args = std.os.args()
+        let opts = tm.cli.parse_args(args) catch { e => {
+            std.sys.Stdio.eprintln("tm: ${e.message}")
+            std.sys.Stdio.eprintln(tm.cli.USAGE)
+            return 2
+        } }
+        let report = tm.runner.execute(opts.command) catch { e => {
+            match e {
+                .ExecFailed { command, errno } => {
+                    let msg = std.os.Errno.message(std.os.Errno { code: errno })
+                    std.sys.Stdio.eprintln("tm: cannot run $command: $msg")
+                    return tm.runner.exit_code_for_exec_errno(errno)
+                }
+                .Wrapper { message } => {
+                    std.sys.Stdio.eprintln("tm: $message")
+                    return 1
+                }
+            }
+        } }
+        let text = match opts.format {
+            .Text => {
+                if opts.verbose {
+                    tm.format.verbose_text(report)
+                } else {
+                    tm.format.report_text(report)
+                }
+            }
+            .Json => tm.format.json_text(report),
+            .Csv => tm.format.csv_text(report),
+        }
+        std.sys.Stdio.eprintln(text)
+        report.exit_status.to_u8()
+    }
+}

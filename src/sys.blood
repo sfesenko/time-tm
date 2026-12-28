@@ -1,0 +1,403 @@
+namespace tm.sys
+
+// Linux x86-64 ABI shapes and constants (validated against host headers in docs/ffi-spike.md).
+
+@repr(C) @derive(Copy)
+pub struct Timeval { pub tv_sec: i64, pub tv_usec: i64 }
+
+@repr(C)
+pub struct Rusage {
+    pub utime: Timeval,
+    pub stime: Timeval,
+    pub maxrss: i64,
+    pub ixrss: i64,
+    pub idrss: i64,
+    pub isrss: i64,
+    pub minflt: i64,
+    pub majflt: i64,
+    pub nswap: i64,
+    pub inblock: i64,
+    pub oublock: i64,
+    pub msgsnd: i64,
+    pub msgrcv: i64,
+    pub nsignals: i64,
+    pub nvcsw: i64,
+    pub nivcsw: i64,
+}
+
+@derive(Copy)
+pub struct SysError { pub errno: i32 }
+@derive(Copy)
+pub struct Spawned { pub pid: i32, pub sync_write: i32, pub err_read: i32, pub sig_fd: i32 }
+@derive(Copy)
+pub enum ExecCheck { Executed, Failed { errno: i32 } }
+@derive(Copy)
+pub enum Reap { Running, Exited { status: i32 }, Failed { errno: i32 } }
+@derive(Copy)
+pub enum PollOutcome { Readable, Timeout, Interrupted, Failed }
+
+@repr(C)
+struct SigSet { words: [u64; 16] }
+
+@repr(C) @derive(Copy)
+struct PipePair { read: i32, write: i32 }
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+@repr(C) @derive(Copy)
+struct Timespec { tv_sec: i64, tv_nsec: i64 }
+
+extern service Sys {
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn execvp(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execvp"
+    fn wait4(pid: i32, mut status: i32, options: i32, mut ru: Rusage) -> i32 fails { std.os.Errno } = "wait4"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn signalfd(fd: i32, mask: SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    fn poll(mut fds: PollFd, nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn pipe2(mut fds: PipePair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn read(fd: i32, @ptr mut buf: [u8], count: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, @ptr buf: [u8], count: u64) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn _exit(status: i32) = "_exit"
+    fn sigprocmask(how: i32, mut set: SigSet, mut old: SigSet) -> i32 fails { std.os.Errno } = "sigprocmask"
+    fn sigtimedwait(set: SigSet, @ptr mut info: [u8], timeout: Timespec) -> i32 fails { std.os.Errno } = "sigtimedwait"
+    fn sysconf(name: i32) -> i64 = "sysconf"
+    fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], bufsiz: u64) -> i64 = "readlink"
+    fn syscall(nr: i64, @ptr mut attr: [u8], a2: i32, a3: i32, a4: i32, a5: i32) -> i64 fails { std.os.Errno } = "syscall"
+    fn getpid() -> i32 = "getpid"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn uname(@ptr mut buf: [u8]) -> i32 = "uname"
+}
+
+const SIGINT: i32 = 2
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIGCHLD: i32 = 17
+const SIG_BLOCK: i32 = 0
+const SIG_UNBLOCK: i32 = 1
+const SIG_SETMASK: i32 = 2
+const SIG_DFL: u64 = 0
+const SIG_IGN: u64 = 1
+const O_CLOEXEC: i32 = 524288
+const O_NONBLOCK: i32 = 2048
+const SFD_CLOEXEC: i32 = O_CLOEXEC
+const SFD_NONBLOCK: i32 = O_NONBLOCK
+const POLLIN: i16 = 1
+const WNOHANG: i32 = 1
+const SC_PAGESIZE: i32 = 30
+const EINVAL: i32 = 22
+
+fn empty_sigset() -> SigSet {
+    SigSet { words: [0; 16] }
+}
+
+fn signal_set() -> SigSet {
+    let words: [u64; 16] = [0; 16]
+    words[0] = (1 << 1) | (1 << 14) | (1 << 16)
+    SigSet { words }
+}
+
+fn drain_sigset() -> SigSet {
+    let words: [u64; 16] = [0; 16]
+    words[0] = (1 << 1) | (1 << 14)
+    SigSet { words }
+}
+
+fn restore_mask(mut old: SigSet) needs { Sys } {
+    let dummy = empty_sigset()
+    let _ = Sys.sigprocmask(SIG_SETMASK, mut old, mut dummy) catch { std.os.Errno { code: _ } => 0 }
+}
+
+pub fn prepare_signals() needs { Sys } {
+    let _ = Sys.signal(SIGCHLD, SIG_DFL)
+    let _ = Sys.signal(SIGPIPE, SIG_IGN)
+    let set = signal_set()
+    let old = empty_sigset()
+    let _ = Sys.sigprocmask(SIG_BLOCK, mut set, mut old) catch { std.os.Errno { code: _ } => 0 }
+}
+
+pub fn platform_supported(sysname: str, machine: str) -> bool {
+    sysname == "Linux" && machine == "x86_64"
+}
+
+fn uts_field(buf: [u8; 390], start: u64) -> str {
+    let end = start
+    while end < start + 65 && buf[end] != 0 {
+        end += 1
+    }
+    let out = ""
+    let i = start
+    while i < end {
+        out.push(std.text.from_scalar(buf[i].to_u32()))
+        i += 1
+    }
+    out
+}
+
+pub fn platform_problem() -> Option<str> needs { Sys } {
+    let buf: [u8; 390] = [0; 390]
+    let rc = Sys.uname(mut buf)
+    if rc != 0 {
+        return .Some("cannot determine platform (uname failed)")
+    }
+    let sysname = uts_field(buf, 0)
+    let machine = uts_field(buf, 260)
+    if platform_supported(sysname, machine) {
+        return .None
+    }
+    let msg = "unsupported platform: $sysname $machine (tm requires Linux x86-64)"
+    .Some(msg)
+}
+
+pub fn close_quiet(fd: i32) needs { Sys } {
+    if fd >= 0 {
+        let _ = Sys.close(fd) catch { std.os.Errno { code: _ } => 0 }
+    }
+}
+
+pub fn release_child(sync_write: i32) needs { Sys } {
+    let marker = b"R"
+    let _ = Sys.write(sync_write, marker, 1) catch { std.os.Errno { code: _ } => 0 }
+    close_quiet(sync_write)
+}
+
+pub fn spawn_held(argv: Vec<str>) -> Spawned needs { Sys } fails { SysError } {
+    if argv.len() == 0 {
+        fail SysError { errno: EINVAL }
+    }
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(argv[0]) catch { std.Malformed { at: _ } => {
+            fail SysError { errno: EINVAL }
+        } }
+        let ptrs: Vec<u64> = Vec.with_capacity(argv.len() + 1)
+        for i in 0..argv.len() {
+            let c = std.ffi.CStr.from_str(argv[i]) catch { std.Malformed { at: _ } => {
+                fail SysError { errno: EINVAL }
+            } }
+            ptrs.push(c.as_ptr())
+        }
+        ptrs.push(0)
+
+        let old_set = empty_sigset()
+        let block_set = signal_set()
+        Sys.sigprocmask(SIG_BLOCK, mut block_set, mut old_set) catch { e => {
+            fail SysError { errno: e.code }
+        } }
+
+        let sync_fds = PipePair { read: -1, write: -1 }
+        Sys.pipe2(mut sync_fds, O_CLOEXEC) catch { e => {
+            restore_mask(mut old_set)
+            fail SysError { errno: e.code }
+        } }
+
+        let err_fds = PipePair { read: -1, write: -1 }
+        Sys.pipe2(mut err_fds, O_CLOEXEC) catch { e => {
+            close_quiet(sync_fds.read)
+            close_quiet(sync_fds.write)
+            restore_mask(mut old_set)
+            fail SysError { errno: e.code }
+        } }
+
+        let sig_fd = Sys.signalfd(-1, block_set, SFD_CLOEXEC | SFD_NONBLOCK) catch { e => {
+            close_quiet(sync_fds.read)
+            close_quiet(sync_fds.write)
+            close_quiet(err_fds.read)
+            close_quiet(err_fds.write)
+            restore_mask(mut old_set)
+            fail SysError { errno: e.code }
+        } }
+
+        let pid = Sys.fork() catch { e => {
+            close_quiet(sync_fds.read)
+            close_quiet(sync_fds.write)
+            close_quiet(err_fds.read)
+            close_quiet(err_fds.write)
+            close_quiet(sig_fd)
+            restore_mask(mut old_set)
+            fail SysError { errno: e.code }
+        } }
+
+        if pid == 0 {
+            close_quiet(sync_fds.write)
+            close_quiet(err_fds.read)
+            close_quiet(sig_fd)
+            let _ = Sys.signal(SIGINT, SIG_DFL)
+            let _ = Sys.signal(SIGTERM, SIG_DFL)
+            let _ = Sys.signal(SIGCHLD, SIG_DFL)
+            let _ = Sys.signal(SIGPIPE, SIG_DFL)
+
+            let one: [u8; 1] = [0; 1]
+            let got = Sys.read(sync_fds.read, mut one, 1) catch { std.os.Errno { code: _ } => 0 }
+            if got != 1 {
+                Sys._exit(127)
+            }
+            close_quiet(sync_fds.read)
+
+            let drain = drain_sigset()
+            let ts = Timespec { tv_sec: 0, tv_nsec: 0 }
+            let draining: bool = true
+            while draining {
+                let info: [u8; 128] = [0; 128]
+                let r = Sys.sigtimedwait(drain, mut info, ts) catch { std.os.Errno { code: _ } => -1 }
+                if r <= 0 {
+                    draining = false
+                }
+            }
+
+            let unblock_set = signal_set()
+            let dummy = empty_sigset()
+            let _ = Sys.sigprocmask(SIG_UNBLOCK, mut unblock_set, mut dummy) catch { std.os.Errno { code: _ } => 0 }
+
+            let code: i32 = Sys.execvp(file, ptrs.view_of()) catch { e => e.code }
+            let bytes: [u8; 4] = [
+                (code & 255).to_u8(),
+                ((code >> 8) & 255).to_u8(),
+                ((code >> 16) & 255).to_u8(),
+                ((code >> 24) & 255).to_u8(),
+            ]
+            let _ = Sys.write(err_fds.write, bytes, 4) catch { std.os.Errno { code: _ } => 0 }
+            Sys._exit(127)
+        }
+
+        close_quiet(sync_fds.read)
+        close_quiet(err_fds.write)
+        Spawned {
+            pid,
+            sync_write: sync_fds.write,
+            err_read: err_fds.read,
+            sig_fd,
+        }
+    }
+}
+
+pub fn check_exec(err_read: i32) -> ExecCheck needs { Sys } {
+    let buf: [u8; 4] = [0; 4]
+    let n: i64 = 0
+    let again: bool = true
+    while again {
+        let r = Sys.read(err_read, mut buf, 4) catch { e => {
+            if e.code == std.os.EINTR { -2 } else { return .Failed { errno: e.code } }
+        } }
+        if r == -2 { continue }
+        n = r
+        again = false
+    }
+    if n == 0 {
+        return .Executed
+    }
+    if n != 4 {
+        return .Failed { errno: std.os.EIO }
+    }
+    let errno = std.bytes.load_u32_le(buf, 0).to_i32()
+    .Failed { errno }
+}
+
+pub fn reap_nonblocking(pid: i32, mut ru: Rusage) -> Reap needs { Sys } {
+    let status: i32 = 0
+    let result: i32 = -1
+    let again: bool = true
+    while again {
+        let r = Sys.wait4(pid, mut status, WNOHANG, mut ru) catch { e => {
+            if e.code == std.os.EINTR { -2 } else { return .Failed { errno: e.code } }
+        } }
+        if r == -2 { continue }
+        result = r
+        again = false
+    }
+    if result == 0 {
+        return .Running
+    }
+    if result > 0 {
+        return .Exited { status }
+    }
+    .Failed { errno: std.os.ECHILD }
+}
+
+pub fn reap_blocking(pid: i32, mut ru: Rusage) -> i32 needs { Sys } fails { SysError } {
+    let status: i32 = 0
+    let done: bool = false
+    while !done {
+        let r = Sys.wait4(pid, mut status, 0, mut ru) catch { e => {
+            if e.code == std.os.EINTR { -2 } else { fail SysError { errno: e.code } }
+        } }
+        if r == -2 { continue }
+        if r > 0 {
+            done = true
+        } else {
+            fail SysError { errno: std.os.ECHILD }
+        }
+    }
+    status
+}
+
+pub fn sleep_ms(ms: i32) needs { Sys } {
+    if ms <= 0 {
+        return
+    }
+    let pfd = PollFd { fd: -1, events: 0, revents: 0 }
+    let _ = Sys.poll(mut pfd, 0, ms) catch { std.os.Errno { code: _ } => 0 }
+}
+
+pub fn poll_signal_fd(sig_fd: i32, timeout_ms: i32) -> PollOutcome needs { Sys } {
+    let pfd = PollFd { fd: sig_fd, events: POLLIN, revents: 0 }
+    let r = Sys.poll(mut pfd, 1, timeout_ms) catch { e => {
+        if e.code == std.os.EINTR { return .Interrupted }
+        return .Failed
+    } }
+    if r > 0 { return .Readable }
+    if r == 0 { return .Timeout }
+    .Failed
+}
+
+pub fn drain_signals(sig_fd: i32) -> Vec<i32> needs { Sys } {
+    let out: Vec<i32> = Vec.new()
+    let more: bool = true
+    while more {
+        let info: [u8; 128] = [0; 128]
+        let n = Sys.read(sig_fd, mut info, 128) catch { std.os.Errno { code: _ } => -1 }
+        if n <= 0 {
+            more = false
+        } else {
+            let signo = std.bytes.load_u32_le(info, 0).to_i32()
+            out.push(signo)
+        }
+    }
+    out
+}
+
+pub fn forward_signal(pid: i32, sig: i32) needs { Sys } {
+    let _ = Sys.kill(pid, sig)
+}
+
+pub fn page_size() -> u64 needs { Sys } {
+    let v = Sys.sysconf(SC_PAGESIZE)
+    if v > 0 { v.to_u64() } else { 0 }
+}
+
+pub fn getpid() -> i32 needs { Sys } {
+    Sys.getpid()
+}
+
+pub fn readlink_path(path: str) -> Option<str> needs { Sys } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { at: _ } => return .None }
+        let buf: [u8; 4096] = [0; 4096]
+        let n = Sys.readlink(c, mut buf, 4096)
+        if n <= 0 || n.to_u64() >= 4096 {
+            return .None
+        }
+        let s = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { at: _ } => return .None }
+        .Some(s)
+    }
+}
+
+pub fn decode_wait_status(status: i32) -> (u16, Option<u16>) {
+    let low = status & 127
+    if low == 0 {
+        let code = (status >> 8) & 255
+        (code.to_u16(), .None)
+    } else {
+        ((128 + low).to_u16(), .Some(low.to_u16()))
+    }
+}

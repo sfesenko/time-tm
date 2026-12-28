@@ -1,0 +1,90 @@
+namespace tm.perf
+
+@derive(Copy)
+pub enum PerfScope { All, User }
+@derive(Copy)
+pub enum OpenAttempt { Opened { fd: i32 }, Denied, Failed }
+@derive(Copy)
+pub struct PerfCounter { pub fd: i32, pub scope: PerfScope }
+
+const SYS_PERF_EVENT_OPEN: i64 = 298
+const PERF_FLAG_FD_CLOEXEC: i32 = 8
+const ATTR_TYPE_HARDWARE: u32 = 0
+const ATTR_SIZE: u32 = 128
+const CONFIG_INSTRUCTIONS: u64 = 1
+const FLAGS_ALL: u64 = 4098
+const FLAGS_USER: u64 = 4194
+
+pub fn perf_attr(scope: PerfScope) -> [u8; 128] {
+    let attr: [u8; 128] = [0; 128]
+    std.bytes.store_u32_le_slice(mut attr, 0, ATTR_TYPE_HARDWARE)
+    std.bytes.store_u32_le_slice(mut attr, 4, ATTR_SIZE)
+    std.bytes.store_u64_le_slice(mut attr, 8, CONFIG_INSTRUCTIONS)
+    let flags = if scope is .User { FLAGS_USER } else { FLAGS_ALL }
+    std.bytes.store_u64_le_slice(mut attr, 40, flags)
+    attr
+}
+
+pub fn scope_name(scope: PerfScope) -> str {
+    if scope is .User { "user" } else { "all" }
+}
+
+pub fn open_instructions_with(
+    child_pid: i32,
+    opener: (PerfScope) -> OpenAttempt,
+) -> Option<PerfCounter> {
+    let _ = child_pid
+    match opener(.All) {
+        .Opened { fd } => return .Some(PerfCounter { fd, scope: .All }),
+        .Failed => return .None,
+        .Denied => {}
+    }
+    match opener(.User) {
+        .Opened { fd } => .Some(PerfCounter { fd, scope: .User }),
+        _ => .None,
+    }
+}
+
+pub fn open_instructions(child_pid: i32) -> Option<PerfCounter> needs { tm.sys.Sys } {
+    open_instructions_with(child_pid) { scope => {
+        let attr = perf_attr(scope)
+        let attempt: OpenAttempt = .Failed
+        let fd = tm.sys.Sys.syscall(
+            SYS_PERF_EVENT_OPEN, mut attr, child_pid, -1, -1, PERF_FLAG_FD_CLOEXEC,
+        ) catch { e => {
+            if e.code == std.os.EACCES || e.code == std.os.EPERM {
+                attempt = .Denied
+            } else {
+                attempt = .Failed
+            }
+            -1
+        } }
+        if fd >= 0 {
+            .Opened { fd: fd.to_i32() }
+        } else {
+            attempt
+        }
+    } }
+}
+
+pub fn read_instructions(fd: i32) -> Option<u64> needs { tm.sys.Sys } {
+    let buf: [u8; 8] = [0; 8]
+    let n: i64 = 0
+    let again: bool = true
+    while again {
+        let r = tm.sys.Sys.read(fd, mut buf, 8) catch { e => {
+            if e.code == std.os.EINTR { -2 } else { return .None }
+        } }
+        if r == -2 { continue }
+        n = r
+        again = false
+    }
+    if n != 8 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+pub fn close_counter(c: PerfCounter) needs { tm.sys.Sys } {
+    tm.sys.close_quiet(c.fd)
+}

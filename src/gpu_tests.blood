@@ -1,0 +1,286 @@
+namespace tm.gpu_tests
+
+test "gpu engine classification table" {
+    assert tm.gpu.classify_engine("render") is .Render
+    assert tm.gpu.classify_engine("gfx") is .Render
+    assert tm.gpu.classify_engine("copy") is .Copy
+    assert tm.gpu.classify_engine("blitter") is .Copy
+    assert tm.gpu.classify_engine("dma") is .Copy
+    assert tm.gpu.classify_engine("video") is .Video
+    assert tm.gpu.classify_engine("enc") is .Video
+    assert tm.gpu.classify_engine("dec") is .Video
+    assert tm.gpu.classify_engine("video-enhance") is .VideoEnhance
+    assert tm.gpu.classify_engine("compute") is .Compute
+    assert tm.gpu.classify_engine("comp") is .Compute
+    assert tm.gpu.classify_engine("unknown-engine") is .Other
+    assert tm.gpu.classify_engine("") is .Other
+    assert tm.gpu.classify_engine("Render") is .Other
+}
+
+test "gpu class sums" {
+    let m: Map<str, u64> = Map.new()
+    m.insert("render", 10)
+    m.insert("gfx", 5)
+    m.insert("blitter", 1)
+    m.insert("copy", 2)
+    m.insert("dma", 3)
+    m.insert("enc", 4)
+    m.insert("video", 5)
+    m.insert("dec", 6)
+    m.insert("video-enhance", 7)
+    m.insert("compute", 8)
+    m.insert("comp", 9)
+    m.insert("weird", 11)
+    m.insert("other-x", 12)
+    let g = tm.report.GpuData { engine_busy_ns: m, sampled: true }
+    let s = tm.gpu.class_sums(g)
+    assert s.render.is_some() && (s.render ?? 0) == 15
+    assert s.copy.is_some() && (s.copy ?? 0) == 6
+    assert s.video.is_some() && (s.video ?? 0) == 15
+    assert s.video_enhance.is_some() && (s.video_enhance ?? 0) == 7
+    assert s.compute.is_some() && (s.compute ?? 0) == 17
+    assert s.other.is_some() && (s.other ?? 0) == 23
+}
+
+test "gpu class sums absent versus zero" {
+    let m: Map<str, u64> = Map.new()
+    m.insert("render", 0)
+    let g = tm.report.GpuData { engine_busy_ns: m, sampled: true }
+    let s = tm.gpu.class_sums(g)
+    assert s.render.is_some() && (s.render ?? 1) == 0
+    assert s.copy.is_none()
+    assert s.video.is_none()
+    assert s.video_enhance.is_none()
+    assert s.compute.is_none()
+    assert s.other.is_none()
+}
+
+fn client_key(device: str, client: u64, engine: str) -> tm.gpu.GpuKey {
+    tm.gpu.GpuKey.Client { device: device.clone(), client_id: client, engine: engine.clone() }
+}
+
+fn fallback_key(pid: i32, fd: i32, engine: str) -> tm.gpu.GpuKey {
+    tm.gpu.GpuKey.Fallback { pid, fd, engine: engine.clone() }
+}
+
+fn one(key: tm.gpu.GpuKey, value: u64) -> Map<tm.gpu.GpuKey, u64> {
+    let m: Map<tm.gpu.GpuKey, u64> = Map.new()
+    m.insert(key.clone(), value)
+    m
+}
+
+test "parse fdinfo" {
+    let text = "pos:\t0\nflags:\t02100002\ndrm-driver:\ti915\ndrm-client-id:\t7\ndrm-engine-render:\t123 ns\ndrm-engine-video-enhance:\t4 ns\ndrm-engine-bad: nope ns\ndrm-engine-nounit: 7\n"
+    let f = tm.gpu.parse_fdinfo(text)
+    assert (f.client_id ?? 999) == 7
+    assert f.engines.len() == 2
+    assert f.engines[0].name == "render"
+    assert f.engines[0].busy_ns == 123
+    assert f.engines[1].name == "video-enhance"
+    assert f.engines[1].busy_ns == 4
+
+    let f2 = tm.gpu.parse_fdinfo("drm-driver: i915\ndrm-engine-copy: 5 ns\n")
+    assert f2.client_id.is_none()
+    assert f2.engines.len() == 1
+    assert f2.engines[0].name == "copy"
+    assert f2.engines[0].busy_ns == 5
+
+    let f3 = tm.gpu.parse_fdinfo("drm-client-id: nope\ndrm-engine-render: bad ns\ndrm-engine-copy: 9 ns\n")
+    assert f3.client_id.is_none()
+    assert f3.engines.len() == 1
+    assert f3.engines[0].name == "copy"
+    assert f3.engines[0].busy_ns == 9
+}
+
+test "gpu accumulator availability and deltas" {
+    let k = client_key("/dev/dri/renderD128", 7, "render")
+    let none_acc = tm.gpu.GpuAccumulator.new()
+    none_acc.observe_pass(one(k, 100), false)
+    assert none_acc.finish().is_none()
+
+    let one_pass = tm.gpu.GpuAccumulator.new()
+    one_pass.observe_pass(one(k, 100), true)
+    match one_pass.finish() {
+        .Some(g) => {
+            assert g.sampled
+            assert g.engine_busy_ns.len() == 0
+        }
+        .None => assert false
+    }
+
+    let acc = tm.gpu.GpuAccumulator.new()
+    acc.observe_pass(one(k, 100), true)
+    acc.observe_pass(one(k, 160), true)
+    match acc.finish() {
+        .Some(g) => {
+            assert g.sampled
+            assert g.engine_busy_ns.len() == 1
+            assert (g.engine_busy_ns.lookup_str("render") ?? 999) == 60
+        }
+        .None => assert false
+    }
+
+    let zero = tm.gpu.GpuAccumulator.new()
+    zero.observe_pass(one(k, 100), true)
+    zero.observe_pass(one(k, 100), true)
+    match zero.finish() {
+        .Some(g) => {
+            assert g.engine_busy_ns.contains_str("render")
+            assert (g.engine_busy_ns.lookup_str("render") ?? 999) == 0
+        }
+        .None => assert false
+    }
+}
+
+test "gpu accumulator clients devices and fallback" {
+    let a = client_key("/dev/dri/renderD128", 1, "render")
+    let b = client_key("/dev/dri/renderD128", 2, "render")
+    let acc = tm.gpu.GpuAccumulator.new()
+    let p1: Map<tm.gpu.GpuKey, u64> = Map.new()
+    p1.insert(a.clone(), 100)
+    p1.insert(b.clone(), 200)
+    acc.observe_pass(p1, true)
+    let p2: Map<tm.gpu.GpuKey, u64> = Map.new()
+    p2.insert(a.clone(), 150)
+    p2.insert(b.clone(), 270)
+    acc.observe_pass(p2, true)
+    match acc.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("render") ?? 0) == 120,
+        .None => assert false,
+    }
+
+    let d1 = client_key("/dev/dri/card0", 7, "render")
+    let d2 = client_key("/dev/dri/renderD128", 7, "render")
+    let acc2 = tm.gpu.GpuAccumulator.new()
+    let p2: Map<tm.gpu.GpuKey, u64> = Map.new()
+    p2.insert(d1.clone(), 100)
+    p2.insert(d2.clone(), 500)
+    acc2.observe_pass(p2, true)
+    let p3: Map<tm.gpu.GpuKey, u64> = Map.new()
+    p3.insert(d1.clone(), 110)
+    p3.insert(d2.clone(), 530)
+    acc2.observe_pass(p3, true)
+    match acc2.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("render") ?? 0) == 40,
+        .None => assert false,
+    }
+
+    let f1 = fallback_key(10, 3, "render")
+    let f2 = fallback_key(11, 4, "render")
+    let acc3 = tm.gpu.GpuAccumulator.new()
+    let q1: Map<tm.gpu.GpuKey, u64> = Map.new()
+    q1.insert(f1.clone(), 100)
+    q1.insert(f2.clone(), 300)
+    acc3.observe_pass(q1, true)
+    let q2: Map<tm.gpu.GpuKey, u64> = Map.new()
+    q2.insert(f1.clone(), 160)
+    q2.insert(f2.clone(), 330)
+    acc3.observe_pass(q2, true)
+    match acc3.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("render") ?? 0) == 90,
+        .None => assert false,
+    }
+}
+
+test "gpu accumulator drops keys absent from a pass" {
+    let a = client_key("/dev/dri/renderD128", 1, "render")
+    let b = client_key("/dev/dri/renderD128", 2, "render")
+    let acc = tm.gpu.GpuAccumulator.new()
+    acc.observe_pass(one(a, 100), true)
+    acc.observe_pass(one(b, 200), true)
+    acc.observe_pass(one(a, 150), true)
+    acc.observe_pass(one(a, 170), true)
+    match acc.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("render") ?? 999) == 20,
+        .None => assert false,
+    }
+}
+
+test "gpu accumulator retires closed and reused keys" {
+    let k = client_key("/dev/dri/renderD128", 1, "render")
+    let other = client_key("/dev/dri/renderD128", 2, "render")
+    let acc = tm.gpu.GpuAccumulator.new()
+    acc.observe_pass(one(k, 100), true)
+    acc.observe_pass(one(k, 160), true)
+    acc.observe_pass(one(other, 5), true)
+    acc.observe_pass(one(k, 10), true)
+    acc.observe_pass(one(k, 30), true)
+    acc.observe_pass(one(k, 5), true)
+    acc.observe_pass(one(k, 15), true)
+    acc.observe_pass(one(other, 20), true)
+    acc.observe_pass(one(other, 25), true)
+    match acc.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("render") ?? 999) == 95,
+        .None => assert false,
+    }
+}
+
+test "gpu accumulator decreasing reset" {
+    let k = client_key("/dev/dri/renderD128", 9, "copy")
+    let acc = tm.gpu.GpuAccumulator.new()
+    acc.observe_pass(one(k, 100), true)
+    acc.observe_pass(one(k, 160), true)
+    match acc.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("copy") ?? 0) == 60,
+        .None => assert false,
+    }
+
+    let dec = tm.gpu.GpuAccumulator.new()
+    dec.observe_pass(one(k, 160), true)
+    dec.observe_pass(one(k, 100), true)
+    match dec.finish() {
+        .Some(g) => assert g.engine_busy_ns.len() == 0,
+        .None => assert false,
+    }
+    dec.observe_pass(one(k, 130), true)
+    match dec.finish() {
+        .Some(g) => assert (g.engine_busy_ns.lookup_str("copy") ?? 0) == 30,
+        .None => assert false,
+    }
+}
+
+test "gpu accumulator class sums agree with verbatim map" {
+    let names: Vec<str> = [
+        "render", "gfx", "blitter", "copy", "dma",
+        "enc", "video", "dec", "video-enhance",
+        "compute", "comp", "unknown",
+    ]
+    let p1: Map<tm.gpu.GpuKey, u64> = Map.new()
+    let p2: Map<tm.gpu.GpuKey, u64> = Map.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let key = client_key("/dev/dri/renderD128", 1, names[i])
+        p1.insert(key.clone(), 1000 + i)
+        p2.insert(key, 1000 + 2 * i + 1)
+        i += 1
+    }
+    let acc = tm.gpu.GpuAccumulator.new()
+    acc.observe_pass(p1, true)
+    acc.observe_pass(p2, true)
+    let g = match acc.finish() {
+        .Some(g) => g,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert g.engine_busy_ns.len() == 12
+    let sums = tm.gpu.class_sums(g)
+    assert (sums.render ?? 0) == 3
+    assert (sums.copy ?? 0) == 12
+    assert (sums.video ?? 0) == 21
+    assert (sums.video_enhance ?? 0) == 9
+    assert (sums.compute ?? 0) == 21
+    assert (sums.other ?? 0) == 12
+    let keys = g.engine_busy_ns.keys_view()
+    let total: u64 = 0
+    let j: u64 = 0
+    while j < keys.len() {
+        total += g.engine_busy_ns.lookup_str(keys[j]) ?? 0
+        j += 1
+    }
+    assert total == 78
+    let class_total = (sums.render ?? 0) + (sums.copy ?? 0) + (sums.video ?? 0)
+        + (sums.video_enhance ?? 0) + (sums.compute ?? 0) + (sums.other ?? 0)
+    assert class_total == total
+}

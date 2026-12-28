@@ -1,0 +1,247 @@
+namespace tm.sys_tests
+
+fn zero_ru() -> tm.sys.Rusage {
+    tm.sys.Rusage {
+        utime: tm.sys.Timeval { tv_sec: 0, tv_usec: 0 },
+        stime: tm.sys.Timeval { tv_sec: 0, tv_usec: 0 },
+        maxrss: 0, ixrss: 0, idrss: 0, isrss: 0,
+        minflt: 0, majflt: 0, nswap: 0,
+        inblock: 0, oublock: 0, msgsnd: 0, msgrcv: 0,
+        nsignals: 0, nvcsw: 0, nivcsw: 0,
+    }
+}
+
+test "platform guard accepts linux x86_64 only" {
+    assert tm.sys.platform_supported("Linux", "x86_64")
+    assert !tm.sys.platform_supported("Linux", "aarch64")
+    assert !tm.sys.platform_supported("Linux", "arm64")
+    assert !tm.sys.platform_supported("Darwin", "x86_64")
+    assert !tm.sys.platform_supported("Linux", "")
+}
+
+test "host platform is supported" {
+    provide { tm.sys.Sys } {
+        assert tm.sys.platform_problem().is_none()
+    }
+}
+
+test "prepare signals resets inherited dispositions" {
+    provide { tm.sys.Sys } {
+        let _ = tm.sys.Sys.signal(17, 1)
+        let _ = tm.sys.Sys.signal(13, 0)
+        tm.sys.prepare_signals()
+        let prev_chld = tm.sys.Sys.signal(17, 0)
+        assert prev_chld == 0
+        let prev_pipe = tm.sys.Sys.signal(13, 1)
+        assert prev_pipe == 1
+    }
+}
+
+test "sleep ms clamps and waits" {
+    provide { tm.sys.Sys } {
+        let start = std.perf.now_ns()
+        tm.sys.sleep_ms(-5)
+        tm.sys.sleep_ms(0)
+        assert std.perf.now_ns() - start < 100_000_000
+        let before = std.perf.now_ns()
+        tm.sys.sleep_ms(15)
+        let elapsed = std.perf.now_ns() - before
+        assert elapsed >= 10_000_000
+        assert elapsed < 1_000_000_000
+    }
+}
+
+test "release child survives dead child" {
+    provide { tm.sys.Sys } {
+        tm.sys.prepare_signals()
+        let sp = tm.sys.spawn_held(["/bin/sleep", "5"])?
+        tm.sys.forward_signal(sp.pid, 9)
+        let ru = zero_ru()
+        let status = tm.sys.reap_blocking(sp.pid, mut ru)?
+        let (code, sig) = tm.sys.decode_wait_status(status)
+        assert code == 137
+        assert (sig ?? 0) == 9
+        tm.sys.release_child(sp.sync_write)
+        tm.sys.close_quiet(sp.err_read)
+        tm.sys.close_quiet(sp.sig_fd)
+    }
+}
+
+test "ffi spawn held child with argv and rusage" {
+    provide { tm.sys.Sys } {
+        assert std.mem.size_of<tm.sys.Rusage>() == 144
+        let sp = tm.sys.spawn_held(["/bin/sh", "-c", "exit 7"])?
+        tm.sys.release_child(sp.sync_write)
+        assert tm.sys.check_exec(sp.err_read) is .Executed
+        tm.sys.close_quiet(sp.err_read)
+        let ru = zero_ru()
+        let status: i32 = -1
+        let start = std.perf.now_ns()
+        loop {
+            match tm.sys.reap_nonblocking(sp.pid, mut ru) {
+                .Running => {
+                    if std.perf.now_ns() - start > 2_000_000_000 { break }
+                }
+                .Exited { status: st } => { status = st; break }
+                .Failed { errno: e } => { assert e == 0; break }
+            }
+        }
+        assert status >= 0
+        let (code, sig) = tm.sys.decode_wait_status(status)
+        assert code == 7
+        assert sig.is_none()
+        let user_ns = ru.utime.tv_sec * 1_000_000_000 + ru.utime.tv_usec * 1_000
+        let sys_ns = ru.stime.tv_sec * 1_000_000_000 + ru.stime.tv_usec * 1_000
+        assert user_ns >= 0 && user_ns < 5_000_000_000
+        assert sys_ns >= 0 && sys_ns < 5_000_000_000
+        let _ = tm.sys.drain_signals(sp.sig_fd)
+        tm.sys.close_quiet(sp.sig_fd)
+
+        let sp2 = tm.sys.spawn_held([
+            "/bin/sh", "-c",
+            "test -z \"$$1\" && test \"$$2\" = \"a b\"",
+            "sh", "", "a b",
+        ])?
+        tm.sys.release_child(sp2.sync_write)
+        assert tm.sys.check_exec(sp2.err_read) is .Executed
+        tm.sys.close_quiet(sp2.err_read)
+        let ru2 = zero_ru()
+        let status2: i32 = -1
+        let start2 = std.perf.now_ns()
+        loop {
+            match tm.sys.reap_nonblocking(sp2.pid, mut ru2) {
+                .Running => {
+                    if std.perf.now_ns() - start2 > 2_000_000_000 { break }
+                }
+                .Exited { status: st } => { status2 = st; break }
+                .Failed { errno: e } => { assert e == 0; break }
+            }
+        }
+        assert status2 >= 0
+        let (code2, sig2) = tm.sys.decode_wait_status(status2)
+        assert code2 == 0
+        assert sig2.is_none()
+        let _ = tm.sys.drain_signals(sp2.sig_fd)
+        tm.sys.close_quiet(sp2.sig_fd)
+    }
+}
+
+test "ffi error pipe reports ENOENT" {
+    provide { tm.sys.Sys } {
+        let sp = tm.sys.spawn_held(["/definitely/missing/tm-command"])?
+        tm.sys.release_child(sp.sync_write)
+        let err = match tm.sys.check_exec(sp.err_read) {
+            .Failed { errno: e } => e,
+            _ => -1,
+        }
+        assert err == 2
+        tm.sys.close_quiet(sp.err_read)
+        let ru = zero_ru()
+        let status = tm.sys.reap_blocking(sp.pid, mut ru)?
+        let (code, sig) = tm.sys.decode_wait_status(status)
+        assert code == 127
+        assert sig.is_none()
+        let _ = tm.sys.drain_signals(sp.sig_fd)
+        tm.sys.close_quiet(sp.sig_fd)
+    }
+}
+
+test "ffi parent-death EOF exits child" {
+    provide { tm.sys.Sys } {
+        let sp = tm.sys.spawn_held(["/bin/sh", "-c", "exit 9"])?
+        tm.sys.close_quiet(sp.sync_write)
+        tm.sys.close_quiet(sp.err_read)
+        let ru = zero_ru()
+        let status = tm.sys.reap_blocking(sp.pid, mut ru)?
+        let (code, sig) = tm.sys.decode_wait_status(status)
+        assert code == 127
+        assert sig.is_none()
+        let _ = tm.sys.drain_signals(sp.sig_fd)
+        tm.sys.close_quiet(sp.sig_fd)
+    }
+}
+
+test "ffi signalfd queues and forwards SIGINT" {
+    provide { tm.sys.Sys } {
+        let sp = tm.sys.spawn_held(["/bin/sleep", "5"])?
+        tm.sys.release_child(sp.sync_write)
+        assert tm.sys.check_exec(sp.err_read) is .Executed
+        tm.sys.close_quiet(sp.err_read)
+        tm.sys.forward_signal(tm.sys.getpid(), 2)
+        let outcome = tm.sys.poll_signal_fd(sp.sig_fd, 100)
+        assert outcome is .Readable
+        let sigs = tm.sys.drain_signals(sp.sig_fd)
+        assert sigs.contains(2)
+        tm.sys.forward_signal(sp.pid, 2)
+        let ru = zero_ru()
+        let status: i32 = -1
+        let start = std.perf.now_ns()
+        loop {
+            match tm.sys.reap_nonblocking(sp.pid, mut ru) {
+                .Running => {
+                    if std.perf.now_ns() - start > 2_000_000_000 { break }
+                }
+                .Exited { status: st } => { status = st; break }
+                .Failed { errno: e } => { assert e == 0; break }
+            }
+        }
+        assert status >= 0
+        let (code, sig) = tm.sys.decode_wait_status(status)
+        assert code == 130
+        assert (sig ?? 0) == 2
+        let _ = tm.sys.drain_signals(sp.sig_fd)
+        tm.sys.close_quiet(sp.sig_fd)
+        assert tm.sys.getpid() > 0
+    }
+}
+
+test "ffi poll timeout and helpers" {
+    provide { tm.sys.Sys } {
+        assert tm.sys.page_size() > 0
+        assert tm.sys.readlink_path("/proc/self/exe").is_some()
+        let sp = tm.sys.spawn_held(["/bin/true"])?
+        tm.sys.release_child(sp.sync_write)
+        assert tm.sys.check_exec(sp.err_read) is .Executed
+        tm.sys.close_quiet(sp.err_read)
+        let ru = zero_ru()
+        let status = tm.sys.reap_blocking(sp.pid, mut ru)?
+        let (code, sig) = tm.sys.decode_wait_status(status)
+        assert code == 0
+        assert sig.is_none()
+        let _ = tm.sys.drain_signals(sp.sig_fd)
+        assert tm.sys.poll_signal_fd(sp.sig_fd, 3) is .Timeout
+        tm.sys.close_quiet(sp.sig_fd)
+    }
+}
+
+test "ffi perf syscall opens or reports permission" {
+    provide { tm.sys.Sys } {
+        let sp = tm.sys.spawn_held([
+            "/bin/sh", "-c",
+            "i=0; while [ $$i -lt 20000 ]; do i=$$((i+1)); done",
+        ])?
+        let attr: [u8; 128] = [0; 128]
+        std.bytes.store_u32_le_slice(mut attr, 0, 0)
+        std.bytes.store_u32_le_slice(mut attr, 4, 128)
+        std.bytes.store_u64_le_slice(mut attr, 8, 1)
+        std.bytes.store_u64_le_slice(mut attr, 40, 4098)
+        let fd: i64 = tm.sys.Sys.syscall(298, mut attr, sp.pid, -1, -1, 8) catch { e => {
+            assert e.code == 1 || e.code == 13
+            -1
+        } }
+        tm.sys.release_child(sp.sync_write)
+        assert tm.sys.check_exec(sp.err_read) is .Executed
+        tm.sys.close_quiet(sp.err_read)
+        let ru = zero_ru()
+        let _status = tm.sys.reap_blocking(sp.pid, mut ru)?
+        if fd >= 0 {
+            let count_bytes: [u8; 8] = [0; 8]
+            let n = tm.sys.Sys.read(fd.to_i32(), mut count_bytes, 8) catch { std.os.Errno { code: _ } => -1 }
+            assert n == 8
+            assert std.bytes.load_u64_le(count_bytes, 0) > 0
+            tm.sys.close_quiet(fd.to_i32())
+        }
+        let _ = tm.sys.drain_signals(sp.sig_fd)
+        tm.sys.close_quiet(sp.sig_fd)
+    }
+}

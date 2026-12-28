@@ -1,0 +1,100 @@
+namespace tm.report
+
+@derive(Copy)
+pub struct RunqueueData { pub wait_ns: u64, pub sampled: bool }
+pub struct GpuData { pub engine_busy_ns: Map<str, u64>, pub sampled: bool }
+pub struct EnergyData { pub pkg_joules_uj: u64, pub scope: str }
+
+pub struct Report {
+    pub command: Vec<str>,
+    pub exit_status: u16,
+    pub signal: Option<u16>,
+    pub real_ns: u64,
+    pub user_ns: u64,
+    pub sys_ns: u64,
+    pub maxrss_kb: u64,
+    pub avg_shared_text_kb: u64,
+    pub avg_unshared_data_kb: u64,
+    pub avg_stack_kb: u64,
+    pub avg_total_kb: u64,
+    pub avg_resident_kb: u64,
+    pub minor_faults: u64,
+    pub major_faults: u64,
+    pub voluntary_switches: u64,
+    pub involuntary_switches: u64,
+    pub swaps: u64,
+    pub fs_in_blocks: u64,
+    pub fs_out_blocks: u64,
+    pub msgs_sent: u64,
+    pub msgs_received: u64,
+    pub signals: u64,
+    pub page_size: u64,
+    pub instructions: Option<u64>,
+    pub instructions_scope: Option<str>,
+    pub runqueue: Option<RunqueueData>,
+    pub gpu: Option<GpuData>,
+    pub energy: Option<EnergyData>,
+}
+
+pub fn cpu_percent_hundredths(user_ns: u64, sys_ns: u64, real_ns: u64) -> u64 {
+    if real_ns == 0 {
+        return 0
+    }
+    let total = user_ns.saturating_add(sys_ns)
+    let q = total / real_ns
+    let r = total % real_ns
+    let base = q.checked_mul(10000) catch { std.Overflow {} => return std.u64.MAX }
+    let wide = std.u64.mul_wide(10000, r)
+    let pair = std.u64.div_rem_wide(wide, real_ns) catch {
+        std.DivByZero {} => return std.u64.MAX,
+        std.Overflow {} => return std.u64.MAX,
+    }
+    let (frac, rem) = pair
+    let combined = base.checked_add(frac) catch { std.Overflow {} => return std.u64.MAX }
+    if rem >= real_ns - rem {
+        if combined == std.u64.MAX { std.u64.MAX } else { combined + 1 }
+    } else {
+        combined
+    }
+}
+
+pub fn format_cpu_percent(hundredths: u64) -> str {
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let out = ""
+    out.push_u64(whole)
+    out.push(".")
+    if frac < 10 {
+        out.push("0")
+    }
+    out.push_u64(frac)
+    out
+}
+
+pub fn format_joules(uj: u64) -> str {
+    let whole = uj / 1_000_000
+    let rem = uj % 1_000_000
+    let out = ""
+    out.push_u64(whole)
+    if rem != 0 {
+        let f = rem
+        let digits: u64 = 6
+        while f % 10 == 0 {
+            f /= 10
+            digits -= 1
+        }
+        out.push(".")
+        let div: u64 = 1
+        let i: u64 = 1
+        while i < digits {
+            div *= 10
+            i += 1
+        }
+        while div > 0 {
+            let digit = (f / div) % 10
+            out.push_u64(digit)
+            div /= 10
+        }
+    }
+    out
+}

@@ -1,0 +1,77 @@
+namespace tm.perf_tests
+
+test "perf attr golden" {
+    let a = tm.perf.perf_attr(.All)
+    assert a.len() == 128
+    assert std.bytes.load_u32_le(a, 0) == 0
+    assert std.bytes.load_u32_le(a, 4) == 128
+    assert std.bytes.load_u64_le(a, 8) == 1
+    assert std.bytes.load_u64_le(a, 40) == 4098
+    let u = tm.perf.perf_attr(.User)
+    assert u.len() == 128
+    assert std.bytes.load_u32_le(u, 0) == 0
+    assert std.bytes.load_u32_le(u, 4) == 128
+    assert std.bytes.load_u64_le(u, 8) == 1
+    assert std.bytes.load_u64_le(u, 40) == 4194
+}
+
+test "perf scope names" {
+    assert tm.perf.scope_name(.All) == "all"
+    assert tm.perf.scope_name(.User) == "user"
+}
+
+test "perf open retries and scopes" {
+    let calls: Vec<str> = Vec.new()
+    let got = tm.perf.open_instructions_with(123) { scope => {
+        calls.push(tm.perf.scope_name(scope))
+        .Opened { fd: 11 }
+    } }
+    assert calls.len() == 1
+    assert calls[0] == "all"
+    match got {
+        .Some(c) => {
+            assert c.fd == 11
+            assert c.scope is .All
+        }
+        .None => assert false
+    }
+
+    let calls2: Vec<str> = Vec.new()
+    let got2 = tm.perf.open_instructions_with(123) { scope => {
+        calls2.push(tm.perf.scope_name(scope))
+        if scope is .All {
+            .Denied
+        } else {
+            .Opened { fd: 12 }
+        }
+    } }
+    assert calls2.len() == 2
+    assert calls2[0] == "all"
+    assert calls2[1] == "user"
+    match got2 {
+        .Some(c) => {
+            assert c.fd == 12
+            assert c.scope is .User
+        }
+        .None => assert false
+    }
+
+    let calls3: Vec<str> = Vec.new()
+    let got3 = tm.perf.open_instructions_with(123) { scope => {
+        calls3.push(tm.perf.scope_name(scope))
+        .Denied
+    } }
+    assert calls3.len() == 2
+    assert calls3[0] == "all"
+    assert calls3[1] == "user"
+    assert got3.is_none()
+
+    let calls4: Vec<str> = Vec.new()
+    let got4 = tm.perf.open_instructions_with(123) { scope => {
+        calls4.push(tm.perf.scope_name(scope))
+        .Failed
+    } }
+    assert calls4.len() == 1
+    assert calls4[0] == "all"
+    assert got4.is_none()
+}

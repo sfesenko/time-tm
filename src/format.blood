@@ -1,0 +1,635 @@
+namespace tm.format
+
+fn is_shell_safe(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '@' || b == '%' || b == '+' || b == '='
+        || b == ':' || b == ',' || b == '.' || b == '/' || b == '-'
+}
+
+pub fn shell_quote(arg: str) -> str {
+    if arg.len() > 0 {
+        let all_safe: bool = true
+        let i: u64 = 0
+        while all_safe && i < arg.len() {
+            if !is_shell_safe(arg.byte(i)) {
+                all_safe = false
+            }
+            i += 1
+        }
+        if all_safe {
+            return arg.clone()
+        }
+    }
+    let out = "'"
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < arg.len() {
+        if arg.byte(i) == '\'' {
+            out.push(arg[start..i])
+            out.push("'\\''")
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(arg[start..arg.len()])
+    out.push("'")
+    out
+}
+
+pub fn shell_join(args: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(shell_quote(args[i]))
+        i += 1
+    }
+    out
+}
+
+pub fn csv_cell(s: str) -> str {
+    let needs = s.contains(",") || s.contains("\"") || s.contains("\r") || s.contains("\n")
+    if !needs {
+        return s.clone()
+    }
+    let out = "\""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '"' {
+            out.push(s[start..i])
+            out.push("\"\"")
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+    out
+}
+
+fn push_json_string(mut out: str, s: str) {
+    out.push("\"")
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20 {
+            out.push(s[start..i])
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == 0x08 {
+                out.push("\\b")
+            } else if b == 0x0c {
+                out.push("\\f")
+            } else if b == 0x0a {
+                out.push("\\n")
+            } else if b == 0x0d {
+                out.push("\\r")
+            } else if b == 0x09 {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                let hex = "0123456789abcdef"
+                let hi = (b >> 4) & 15
+                let lo = b & 15
+                out.push(hex[hi.to_u64()..hi.to_u64() + 1])
+                out.push(hex[lo.to_u64()..lo.to_u64() + 1])
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+}
+
+fn push_json_u64(mut out: str, key: str, v: u64) {
+    out.push(",\"")
+    out.push(key)
+    out.push("\":")
+    out.push_u64(v)
+}
+
+pub fn json_text(r: tm.report.Report) -> str {
+    let out = ""
+    out.push("{\"command\":[")
+    let i: u64 = 0
+    while i < r.command.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_json_string(mut out, r.command[i])
+        i += 1
+    }
+    out.push("],\"exit_status\":")
+    out.push_u64(r.exit_status.to_u64())
+    out.push(",\"signal\":")
+    if r.signal is .Some(sig) {
+        out.push_u64(sig.to_u64())
+    } else {
+        out.push("null")
+    }
+    push_json_u64(mut out, "real_ns", r.real_ns)
+    push_json_u64(mut out, "user_ns", r.user_ns)
+    push_json_u64(mut out, "sys_ns", r.sys_ns)
+    out.push(",\"cpu_percent\":")
+    out.push(tm.report.format_cpu_percent(tm.report.cpu_percent_hundredths(r.user_ns, r.sys_ns, r.real_ns)))
+    push_json_u64(mut out, "maxrss_kb", r.maxrss_kb)
+    push_json_u64(mut out, "minor_faults", r.minor_faults)
+    push_json_u64(mut out, "major_faults", r.major_faults)
+    push_json_u64(mut out, "voluntary_switches", r.voluntary_switches)
+    push_json_u64(mut out, "involuntary_switches", r.involuntary_switches)
+    push_json_u64(mut out, "swaps", r.swaps)
+    push_json_u64(mut out, "fs_in_blocks", r.fs_in_blocks)
+    push_json_u64(mut out, "fs_out_blocks", r.fs_out_blocks)
+    push_json_u64(mut out, "msgs_sent", r.msgs_sent)
+    push_json_u64(mut out, "msgs_received", r.msgs_received)
+    push_json_u64(mut out, "signals", r.signals)
+    push_json_u64(mut out, "page_size", r.page_size)
+
+    out.push(",\"instructions\":")
+    if r.instructions is .Some(v) {
+        out.push_u64(v)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"instructions_scope\":")
+    if r.instructions_scope is .Some(scope) {
+        push_json_string(mut out, scope)
+    } else {
+        out.push("null")
+    }
+
+    out.push(",\"runqueue\":")
+    if r.runqueue is .Some(rq) {
+        out.push("{\"wait_ns\":")
+        out.push_u64(rq.wait_ns)
+        out.push(",\"sampled\":")
+        if rq.sampled {
+            out.push("true")
+        } else {
+            out.push("false")
+        }
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+
+    out.push(",\"gpu\":")
+    if r.gpu is .Some(g) {
+        out.push("{\"engine_busy_ns\":{")
+        let keys: Vec<str> = g.engine_busy_ns.keys()
+        keys.sort()
+        let j: u64 = 0
+        while j < keys.len() {
+            if j > 0 {
+                out.push(",")
+            }
+            let name = keys[j]
+            push_json_string(mut out, name)
+            out.push(":")
+            out.push_u64(g.engine_busy_ns.lookup_str(name) ?? 0)
+            j += 1
+        }
+        out.push("},\"sampled\":")
+        if g.sampled {
+            out.push("true")
+        } else {
+            out.push("false")
+        }
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+
+    out.push(",\"energy\":")
+    if r.energy is .Some(e) {
+        out.push("{\"pkg_joules\":")
+        out.push(tm.report.format_joules(e.pkg_joules_uj))
+        out.push(",\"scope\":")
+        push_json_string(mut out, e.scope)
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+    out.push("}")
+    out
+}
+
+const CSV_HEADER: str = "command,exit_status,signal,real_ns,user_ns,sys_ns,cpu_percent,maxrss_kb,minor_faults,major_faults,voluntary_switches,involuntary_switches,swaps,fs_in_blocks,fs_out_blocks,msgs_sent,msgs_received,signals,page_size,instructions,instructions_scope,runqueue_wait_ns,runqueue_sampled,gpu_engine_render_ns,gpu_engine_copy_ns,gpu_engine_video_ns,gpu_engine_video_enhance_ns,gpu_engine_compute_ns,gpu_engine_other_ns,gpu_sampled,energy_pkg_joules,energy_scope"
+
+fn push_csv_u64(mut out: str, v: u64) {
+    out.push_u64(v)
+    out.push(",")
+}
+
+fn push_csv_opt_u64(mut out: str, v: Option<u64>) {
+    if v is .Some(x) {
+        out.push_u64(x)
+    }
+    out.push(",")
+}
+
+pub fn csv_text(r: tm.report.Report) -> str {
+    let out = ""
+    out.push(CSV_HEADER)
+    out.push("\n")
+    out.push(csv_cell(shell_join(r.command)))
+    out.push(",")
+    push_csv_u64(mut out, r.exit_status.to_u64())
+    if r.signal is .Some(sig) {
+        out.push_u64(sig.to_u64())
+    }
+    out.push(",")
+    push_csv_u64(mut out, r.real_ns)
+    push_csv_u64(mut out, r.user_ns)
+    push_csv_u64(mut out, r.sys_ns)
+    out.push(tm.report.format_cpu_percent(tm.report.cpu_percent_hundredths(r.user_ns, r.sys_ns, r.real_ns)))
+    out.push(",")
+    push_csv_u64(mut out, r.maxrss_kb)
+    push_csv_u64(mut out, r.minor_faults)
+    push_csv_u64(mut out, r.major_faults)
+    push_csv_u64(mut out, r.voluntary_switches)
+    push_csv_u64(mut out, r.involuntary_switches)
+    push_csv_u64(mut out, r.swaps)
+    push_csv_u64(mut out, r.fs_in_blocks)
+    push_csv_u64(mut out, r.fs_out_blocks)
+    push_csv_u64(mut out, r.msgs_sent)
+    push_csv_u64(mut out, r.msgs_received)
+    push_csv_u64(mut out, r.signals)
+    push_csv_u64(mut out, r.page_size)
+    push_csv_opt_u64(mut out, r.instructions)
+    if r.instructions_scope is .Some(scope) {
+        out.push(csv_cell(scope))
+    }
+    out.push(",")
+    if r.runqueue is .Some(rq) {
+        out.push_u64(rq.wait_ns)
+        out.push(",")
+        if rq.sampled {
+            out.push("true")
+        }
+    } else {
+        out.push(",")
+    }
+    out.push(",")
+
+    let render: Option<u64> = .None
+    let copy: Option<u64> = .None
+    let video: Option<u64> = .None
+    let video_enhance: Option<u64> = .None
+    let compute: Option<u64> = .None
+    let other: Option<u64> = .None
+    let gpu_sampled: bool = false
+    if r.gpu is .Some(g) {
+        gpu_sampled = g.sampled
+        let sums = tm.gpu.class_sums(g)
+        render = sums.render
+        copy = sums.copy
+        video = sums.video
+        video_enhance = sums.video_enhance
+        compute = sums.compute
+        other = sums.other
+    }
+    if render is .Some(v) { out.push_u64(v) }
+    out.push(",")
+    if copy is .Some(v) { out.push_u64(v) }
+    out.push(",")
+    if video is .Some(v) { out.push_u64(v) }
+    out.push(",")
+    if video_enhance is .Some(v) { out.push_u64(v) }
+    out.push(",")
+    if compute is .Some(v) { out.push_u64(v) }
+    out.push(",")
+    if other is .Some(v) { out.push_u64(v) }
+    out.push(",")
+    if gpu_sampled {
+        out.push("true")
+    }
+    out.push(",")
+    if r.energy is .Some(e) {
+        out.push(tm.report.format_joules(e.pkg_joules_uj))
+        out.push(",")
+        out.push(csv_cell(e.scope))
+    } else {
+        out.push(",")
+    }
+    out
+}
+
+fn div_round_half_up(num: u64, den: u64) -> u64 {
+    let q = num / den
+    let r = num % den
+    if r >= den - r {
+        q.saturating_add(1)
+    } else {
+        q
+    }
+}
+
+fn push_two_digits(mut out: str, v: u64) {
+    if v < 10 {
+        out.push("0")
+    }
+    out.push_u64(v)
+}
+
+fn duration_parts(ns: u64) -> (str, str) {
+    if ns < 1_000 {
+        let num = ""
+        num.push_u64(ns)
+        return (num, "ns")
+    }
+    if ns < 1_000_000 {
+        let hundredths = div_round_half_up(ns, 10)
+        if hundredths < 100_000 {
+            return (tm.report.format_cpu_percent(hundredths), "us")
+        }
+    }
+    if ns < 1_000_000_000 {
+        let hundredths = div_round_half_up(ns, 10_000)
+        if hundredths < 100_000 {
+            return (tm.report.format_cpu_percent(hundredths), "ms")
+        }
+    }
+    let hundredths = div_round_half_up(ns, 10_000_000)
+    if hundredths < 6_000 {
+        return (tm.report.format_cpu_percent(hundredths), "s")
+    }
+    let total_secs = hundredths / 100
+    let frac = hundredths % 100
+    let minutes = total_secs / 60
+    let secs = total_secs % 60
+    let out = ""
+    out.push_u64(minutes)
+    out.push(" min, ")
+    out.push(tm.report.format_cpu_percent(secs * 100 + frac))
+    return (out, "s")
+}
+
+pub fn human_duration(ns: u64) -> str {
+    let (num, unit) = duration_parts(ns)
+    let out = num.clone()
+    out.push(" ")
+    out.push(unit)
+    out
+}
+
+fn elapsed_text(ns: u64) -> str {
+    let total_h = div_round_half_up(ns, 10_000_000)
+    let total_secs = total_h / 100
+    let frac = total_h % 100
+    let hours = total_secs / 3600
+    let rem = total_secs % 3600
+    let minutes = rem / 60
+    let secs = rem % 60
+    let out = ""
+    if hours > 0 {
+        out.push_u64(hours)
+        out.push(":")
+        push_two_digits(mut out, minutes)
+        out.push(":")
+        push_two_digits(mut out, secs)
+    } else {
+        out.push_u64(minutes)
+        out.push(":")
+        push_two_digits(mut out, secs)
+    }
+    out.push(".")
+    push_two_digits(mut out, frac)
+    out
+}
+
+pub const REPORT_HEADER: str = "\n─── tm ────────────────────────────────────────────\n"
+
+fn push_grouped_u64(mut out: str, v: u64) {
+    let chunks: Vec<str> = Vec.new()
+    let rest = v
+    if rest == 0 {
+        chunks.push("0")
+    } else {
+        while rest > 0 {
+            let chunk = rest % 1000
+            let s = ""
+            if rest >= 1000 {
+                if chunk < 100 {
+                    s.push("0")
+                }
+                if chunk < 10 {
+                    s.push("0")
+                }
+            }
+            s.push_u64(chunk)
+            chunks.push(s)
+            rest /= 1000
+        }
+    }
+    let i: u64 = chunks.len()
+    while i > 0 {
+        i -= 1
+        if i < chunks.len() - 1 {
+            out.push(",")
+        }
+        out.push(chunks[i])
+    }
+}
+
+pub fn report_text(r: tm.report.Report) -> str {
+    let labels: Vec<str> = Vec.new()
+    let numbers: Vec<str> = Vec.new()
+    let suffixes: Vec<str> = Vec.new()
+    let (real_num, real_unit) = duration_parts(r.real_ns)
+    labels.push("real")
+    numbers.push(real_num)
+    suffixes.push(real_unit)
+    let (user_num, user_unit) = duration_parts(r.user_ns)
+    labels.push("user")
+    numbers.push(user_num)
+    suffixes.push(user_unit)
+    let (sys_num, sys_unit) = duration_parts(r.sys_ns)
+    labels.push("sys")
+    numbers.push(sys_num)
+    suffixes.push(sys_unit)
+    let wide = std.u64.mul_wide(r.maxrss_kb, 10)
+    let pair: (u64, u64) = std.u64.div_rem_wide(wide, 1024) catch {
+        std.DivByZero {} => (0, 0),
+        std.Overflow {} => (0, 0),
+    }
+    let (tenths_raw, rem) = pair
+    let tenths = if rem >= 1024 - rem { tenths_raw.saturating_add(1) } else { tenths_raw }
+    let maxrss = ""
+    maxrss.push_u64(tenths / 10)
+    maxrss.push(".")
+    maxrss.push_u64(tenths % 10)
+    labels.push("maxrss")
+    numbers.push(maxrss)
+    suffixes.push("MiB")
+    if r.instructions is .Some(v) {
+        if r.instructions_scope is .Some(scope) {
+            let ins = ""
+            push_grouped_u64(mut ins, v)
+            labels.push("instructions")
+            numbers.push(ins)
+            suffixes.push("($scope)")
+        }
+    }
+    if r.runqueue is .Some(rq) {
+        let (rq_num, rq_unit) = duration_parts(rq.wait_ns)
+        labels.push("runqueue")
+        numbers.push(rq_num)
+        suffixes.push(rq_unit)
+    }
+    if r.energy is .Some(e) {
+        labels.push("energy")
+        numbers.push(tm.report.format_joules(e.pkg_joules_uj))
+        suffixes.push("J")
+    }
+    if r.gpu is .Some(g) {
+        let keys: Vec<str> = g.engine_busy_ns.keys()
+        keys.sort()
+        let j: u64 = 0
+        while j < keys.len() {
+            let name = keys[j]
+            labels.push("gpu $name")
+            let (busy_num, busy_unit) = duration_parts(g.engine_busy_ns.lookup_str(name) ?? 0)
+            numbers.push(busy_num)
+            suffixes.push(busy_unit)
+            j += 1
+        }
+    }
+
+    let label_w: u64 = 14
+    let num_w: u64 = 0
+    let i: u64 = 0
+    while i < labels.len() {
+        if labels[i].len() > label_w {
+            label_w = labels[i].len()
+        }
+        if numbers[i].len() > num_w {
+            num_w = numbers[i].len()
+        }
+        i += 1
+    }
+
+    let out = REPORT_HEADER.clone()
+    i = 0
+    while i < labels.len() {
+        if out.len() > 0 && out.byte(out.len() - 1) != '\n' {
+            out.push("\n")
+        }
+        out.push("  ")
+        out.push(labels[i])
+        let pad: u64 = label_w - labels[i].len()
+        while pad > 0 {
+            out.push(" ")
+            pad -= 1
+        }
+        out.push(" ")
+        let num_pad: u64 = num_w - numbers[i].len()
+        while num_pad > 0 {
+            out.push(" ")
+            num_pad -= 1
+        }
+        out.push(numbers[i])
+        out.push(" ")
+        out.push(suffixes[i])
+        i += 1
+    }
+    out
+}
+
+fn push_verbose_u64_row(mut out: str, label: str, v: u64) {
+    out.push("\n\t")
+    out.push(label)
+    out.push(": ")
+    out.push_u64(v)
+}
+
+pub fn verbose_text(r: tm.report.Report) -> str {
+    let out = REPORT_HEADER.clone()
+    let first: bool = true
+    if r.signal is .Some(sig) {
+        out.push("Command terminated by signal ")
+        out.push_u64(sig.to_u64())
+        first = false
+    }
+    if !first {
+        out.push("\n")
+    }
+    out.push("\tCommand being timed: \"")
+    let i: u64 = 0
+    while i < r.command.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(r.command[i])
+        i += 1
+    }
+    out.push("\"")
+
+    out.push("\n\tUser time (seconds): ")
+    out.push(tm.report.format_cpu_percent(div_round_half_up(r.user_ns, 10_000_000)))
+    out.push("\n\tSystem time (seconds): ")
+    out.push(tm.report.format_cpu_percent(div_round_half_up(r.sys_ns, 10_000_000)))
+    out.push("\n\tPercent of CPU this job got: ")
+    out.push_u64(tm.report.cpu_percent_hundredths(r.user_ns, r.sys_ns, r.real_ns) / 100)
+    out.push("%")
+    out.push("\n\tElapsed (wall clock) time (h:mm:ss or m:ss): ")
+    out.push(elapsed_text(r.real_ns))
+
+    push_verbose_u64_row(mut out, "Average shared text size (kbytes)", r.avg_shared_text_kb)
+    push_verbose_u64_row(mut out, "Average unshared data size (kbytes)", r.avg_unshared_data_kb)
+    push_verbose_u64_row(mut out, "Average stack size (kbytes)", r.avg_stack_kb)
+    push_verbose_u64_row(mut out, "Average total size (kbytes)", r.avg_total_kb)
+    push_verbose_u64_row(mut out, "Maximum resident set size (kbytes)", r.maxrss_kb)
+    push_verbose_u64_row(mut out, "Average resident set size (kbytes)", r.avg_resident_kb)
+    push_verbose_u64_row(mut out, "Major (requiring I/O) page faults", r.major_faults)
+    push_verbose_u64_row(mut out, "Minor (reclaiming a frame) page faults", r.minor_faults)
+    push_verbose_u64_row(mut out, "Voluntary context switches", r.voluntary_switches)
+    push_verbose_u64_row(mut out, "Involuntary context switches", r.involuntary_switches)
+    push_verbose_u64_row(mut out, "Swaps", r.swaps)
+    push_verbose_u64_row(mut out, "File system inputs", r.fs_in_blocks)
+    push_verbose_u64_row(mut out, "File system outputs", r.fs_out_blocks)
+    push_verbose_u64_row(mut out, "Socket messages sent", r.msgs_sent)
+    push_verbose_u64_row(mut out, "Socket messages received", r.msgs_received)
+    push_verbose_u64_row(mut out, "Signals delivered", r.signals)
+    push_verbose_u64_row(mut out, "Page size (bytes)", r.page_size)
+    push_verbose_u64_row(mut out, "Exit status", r.exit_status.to_u64())
+
+    if r.instructions is .Some(v) {
+        if r.instructions_scope is .Some(scope) {
+            out.push("\n\tInstructions: ")
+            out.push_u64(v)
+            out.push(" (scope: ")
+            out.push(scope)
+            out.push(")")
+        }
+    }
+    if r.gpu is .Some(g) {
+        let keys: Vec<str> = g.engine_busy_ns.keys()
+        keys.sort()
+        let j: u64 = 0
+        while j < keys.len() {
+            let name = keys[j]
+            out.push("\n\tGPU engine ")
+            out.push(name)
+            out.push(" time (ns): ")
+            out.push_u64(g.engine_busy_ns.lookup_str(name) ?? 0)
+            j += 1
+        }
+    }
+    if r.runqueue is .Some(rq) {
+        out.push("\n\tRunqueue wait (ns): ")
+        out.push_u64(rq.wait_ns)
+    }
+    if r.energy is .Some(e) {
+        out.push("\n\tPackage energy (joules): ")
+        out.push(tm.report.format_joules(e.pkg_joules_uj))
+    }
+    out
+}

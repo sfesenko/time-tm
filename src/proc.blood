@@ -1,0 +1,308 @@
+namespace tm.proc
+
+pub struct Sampled {
+    pub runqueue: Option<tm.report.RunqueueData>,
+    pub gpu: Option<tm.report.GpuData>,
+}
+
+pub struct Sampler {
+    accum: tm.runqueue.RunqueueAccumulator,
+    gpu_accum: tm.gpu.GpuAccumulator,
+    root_pid: i32,
+}
+
+struct GpuPass {
+    map: Map<tm.gpu.GpuKey, u64>,
+    saw: bool,
+}
+
+fn GpuPass.new() -> GpuPass {
+    GpuPass { map: Map.new(), saw: false }
+}
+
+fn pass_put_max(mut pass: Map<tm.gpu.GpuKey, u64>, key: tm.gpu.GpuKey, value: u64) {
+    let old = pass.lookup(key.clone())
+    if old is .Some(v) {
+        if value > v {
+            pass.insert(key.clone(), value)
+        }
+    } else {
+        pass.insert(key.clone(), value)
+    }
+}
+
+fn GpuPass.put(mut p: GpuPass, key: tm.gpu.GpuKey, value: u64) {
+    pass_put_max(mut p.map, key, value)
+}
+
+pub fn Sampler.new(root_pid: i32) -> Sampler {
+    Sampler {
+        accum: tm.runqueue.RunqueueAccumulator.new(),
+        gpu_accum: tm.gpu.GpuAccumulator.new(),
+        root_pid,
+    }
+}
+
+fn parse_pid(name: str) -> Option<i32> {
+    if name.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let v = std.text.parse_i64(name) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if v <= 0 || v > 2_147_483_647 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    .Some(text)
+}
+
+fn parse_fd_num(name: str) -> Option<i32> {
+    if name.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let v = std.text.parse_i64(name) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if v < 0 || v > 2_147_483_647 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+fn copy_str(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+fn parse_children(text: str) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return out
+    }
+    let fields = trimmed.split(" ")
+    let i: u64 = 0
+    while i < fields.len() {
+        if parse_pid(fields[i]) is .Some(pid) {
+            out.push(pid)
+        }
+        i += 1
+    }
+    out
+}
+
+fn sample_thread(mut s: Sampler, pid: i32, tid: i32) needs { std.sys.Fs } {
+    let stat_path = "/proc/${pid}/task/${tid}/stat"
+    let stat_opt = read_text_opt(stat_path)
+    if stat_opt is .Some(stat_text) {
+        let parsed = tm.runqueue.parse_proc_stat(stat_text)
+        if parsed is .Some(stat) {
+            let sched_path = "/proc/${pid}/task/${tid}/schedstat"
+            let sched_opt = read_text_opt(sched_path)
+            if sched_opt is .Some(sched_text) {
+                let wait_opt = tm.runqueue.parse_schedstat_wait(sched_text)
+                if wait_opt is .Some(wait_ns) {
+                    let key = tm.runqueue.ThreadKey {
+                        pid,
+                        tid,
+                        starttime: stat.starttime,
+                    }
+                    s.accum.observe(key, wait_ns)
+                }
+            }
+        }
+    }
+}
+
+fn scan_pid_gpu(mut pass: GpuPass, pid: i32) needs { std.sys.Fs, tm.sys.Sys } {
+    let fd_dir = "/proc/${pid}/fd"
+    let fds: Vec<std.sys.DirEntry> = std.sys.Fs.list(fd_dir) catch {
+        std.sys.IoError { kind: _, path: _ } => return,
+    }
+    let f: u64 = 0
+    while f < fds.len() {
+        if parse_fd_num(fds[f].name) is .Some(fd) {
+            let link_path = "/proc/${pid}/fd/${fd}"
+            let dev_opt = tm.sys.readlink_path(link_path)
+            if dev_opt is .Some(dev) {
+                if dev.starts_with("/dev/dri/") {
+                    let info_path = "/proc/${pid}/fdinfo/${fd}"
+                    let info_opt = read_text_opt(info_path)
+                    if info_opt is .Some(info_text) {
+                        let info = tm.gpu.parse_fdinfo(info_text)
+                        if info.engines.len() > 0 {
+                            pass.saw = true
+                            if info.client_id is .Some(cid) {
+                                let e: u64 = 0
+                                while e < info.engines.len() {
+                                    let key = tm.gpu.GpuKey.Client {
+                                        device: copy_str(dev),
+                                        client_id: cid,
+                                        engine: copy_str(info.engines[e].name),
+                                    }
+                                    pass.put(key, info.engines[e].busy_ns)
+                                    e += 1
+                                }
+                            } else {
+                                let e: u64 = 0
+                                while e < info.engines.len() {
+                                    let key = tm.gpu.GpuKey.Fallback {
+                                        pid,
+                                        fd,
+                                        engine: copy_str(info.engines[e].name),
+                                    }
+                                    pass.put(key, info.engines[e].busy_ns)
+                                    e += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        f += 1
+    }
+}
+
+fn sample_legacy(mut s: Sampler) needs { std.sys.Fs, tm.sys.Sys } {
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { kind: _, path: _ } => return,
+    }
+    let ppids: Map<i32, i32> = Map.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        if parse_pid(entries[i].name) is .Some(pid) {
+            let path = "/proc/${pid}/stat"
+            let text_opt = read_text_opt(path)
+            if text_opt is .Some(text) {
+                let st_opt = tm.runqueue.parse_proc_stat(text)
+                if st_opt is .Some(st) {
+                    ppids.insert(pid, st.ppid)
+                }
+            }
+        }
+        i += 1
+    }
+
+    let reachable: Map<i32, bool> = Map.new()
+    reachable.insert(s.root_pid, true)
+    let changed: bool = true
+    while changed {
+        changed = false
+        let keys = ppids.keys_view()
+        let k: u64 = 0
+        while k < keys.len() {
+            let pid = keys[k]
+            if !reachable.contains(pid) {
+                let ppid = ppids.lookup(pid) ?? -1
+                if reachable.contains(ppid) {
+                    reachable.insert(pid, true)
+                    changed = true
+                }
+            }
+            k += 1
+        }
+    }
+
+    let pass = GpuPass.new()
+    let rkeys = reachable.keys_view()
+    let r: u64 = 0
+    while r < rkeys.len() {
+        let pid = rkeys[r]
+        scan_pid_gpu(mut pass, pid)
+        let task_dir = "/proc/${pid}/task"
+        let tasks: Vec<std.sys.DirEntry> = std.sys.Fs.list(task_dir) catch {
+            std.sys.IoError { kind: _, path: _ } => Vec.new(),
+        }
+        let t: u64 = 0
+        while t < tasks.len() {
+            if parse_pid(tasks[t].name) is .Some(tid) {
+                sample_thread(mut s, pid, tid)
+            }
+            t += 1
+        }
+        r += 1
+    }
+    let map = pass.map
+    let saw = pass.saw
+    s.gpu_accum.observe_pass(map, saw)
+}
+
+pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, tm.sys.Sys } {
+    let probe_path = "/proc/${s.root_pid}/task/${s.root_pid}/children"
+    let probe = read_text_opt(probe_path)
+    if probe.is_none() {
+        sample_legacy(mut s)
+        return
+    }
+
+    let pass = GpuPass.new()
+    let visited: Set<i32> = Set.new()
+    let queue: Vec<i32> = Vec.new()
+    queue.push(s.root_pid)
+    let _ = visited.insert(s.root_pid)
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let pid = queue[qi]
+        qi += 1
+        scan_pid_gpu(mut pass, pid)
+        let task_dir = "/proc/${pid}/task"
+        let tasks: Vec<std.sys.DirEntry> = std.sys.Fs.list(task_dir) catch {
+            std.sys.IoError { kind: _, path: _ } => Vec.new(),
+        }
+        let t: u64 = 0
+        while t < tasks.len() {
+            if parse_pid(tasks[t].name) is .Some(tid) {
+                sample_thread(mut s, pid, tid)
+                let children_path = "/proc/${pid}/task/${tid}/children"
+                let children_opt = read_text_opt(children_path)
+                if children_opt is .Some(children_text) {
+                    let children = parse_children(children_text)
+                    let c: u64 = 0
+                    while c < children.len() {
+                        let cpid = children[c]
+                        if visited.insert(cpid) {
+                            queue.push(cpid)
+                        }
+                        c += 1
+                    }
+                }
+            }
+            t += 1
+        }
+    }
+    let map = pass.map
+    let saw = pass.saw
+    s.gpu_accum.observe_pass(map, saw)
+}
+
+pub fn Sampler.finish(s: Sampler) -> Sampled {
+    Sampled { runqueue: s.accum.finish(), gpu: s.gpu_accum.finish() }
+}

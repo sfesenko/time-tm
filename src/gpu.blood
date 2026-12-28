@@ -1,0 +1,254 @@
+namespace tm.gpu
+
+@derive(Copy)
+pub enum EngineClass { Render, Copy, Video, VideoEnhance, Compute, Other }
+
+pub struct ClassSums {
+    pub render: Option<u64>,
+    pub copy: Option<u64>,
+    pub video: Option<u64>,
+    pub video_enhance: Option<u64>,
+    pub compute: Option<u64>,
+    pub other: Option<u64>,
+}
+
+pub fn classify_engine(name: str) -> EngineClass {
+    if name == "render" || name == "gfx" {
+        return .Render
+    }
+    if name == "copy" || name == "blitter" || name == "dma" {
+        return .Copy
+    }
+    if name == "video" || name == "enc" || name == "dec" {
+        return .Video
+    }
+    if name == "video-enhance" {
+        return .VideoEnhance
+    }
+    if name == "compute" || name == "comp" {
+        return .Compute
+    }
+    .Other
+}
+
+fn add_sum(cur: Option<u64>, v: u64) -> Option<u64> {
+    match cur {
+        .Some(x) => .Some(x.saturating_add(v)),
+        .None => .Some(v),
+    }
+}
+
+pub fn class_sums(g: tm.report.GpuData) -> ClassSums {
+    let render: Option<u64> = .None
+    let copy: Option<u64> = .None
+    let video: Option<u64> = .None
+    let video_enhance: Option<u64> = .None
+    let compute: Option<u64> = .None
+    let other: Option<u64> = .None
+    let keys = g.engine_busy_ns.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        let v = g.engine_busy_ns.lookup_str(name) ?? 0
+        match classify_engine(name) {
+            .Render => { render = add_sum(render, v) }
+            .Copy => { copy = add_sum(copy, v) }
+            .Video => { video = add_sum(video, v) }
+            .VideoEnhance => { video_enhance = add_sum(video_enhance, v) }
+            .Compute => { compute = add_sum(compute, v) }
+            .Other => { other = add_sum(other, v) }
+        }
+        i += 1
+    }
+    ClassSums { render, copy, video, video_enhance, compute, other }
+}
+
+pub struct EngineCounter {
+    pub name: str,
+    pub busy_ns: u64,
+}
+
+pub struct Fdinfo {
+    pub client_id: Option<u64>,
+    pub engines: Vec<EngineCounter>,
+}
+
+@derive(Eq, Hash)
+pub enum GpuKey {
+    Client { device: str, client_id: u64, engine: str },
+    Fallback { pid: i32, fd: i32, engine: str },
+}
+
+@derive(Copy)
+struct GpuEntry {
+    first: u64,
+    last: u64,
+    count: u64,
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let v = std.text.parse_u64(s) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(v)
+}
+
+fn find_opt(s: str, needle: str) -> Option<u64> {
+    let at = s.find(needle) catch { std.NotFound {} => return .None }
+    .Some(at)
+}
+
+fn owned(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+pub fn parse_fdinfo(text: str) -> Fdinfo {
+    let client_id: Option<u64> = .None
+    let engines: Vec<EngineCounter> = Vec.new()
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("drm-client-id:") {
+            let rest = line["drm-client-id:".len()..].trim()
+            if parse_u64_opt(rest) is .Some(v) {
+                client_id = .Some(v)
+            }
+        } else if line.starts_with("drm-engine-") {
+            if find_opt(line, ":") is .Some(colon) {
+                let prefix_len = "drm-engine-".len()
+                if colon > prefix_len {
+                    let rest = line[colon + 1..].trim()
+                    if rest.len() > 0 {
+                        let fields = rest.split(" ")
+                        if fields.len() >= 2 && fields[1] == "ns" {
+                            if parse_u64_opt(fields[0]) is .Some(ns) {
+                                let name = ""
+                                name.push(line[prefix_len..colon])
+                                engines.push(EngineCounter { name, busy_ns: ns })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    Fdinfo { client_id, engines }
+}
+
+pub struct GpuAccumulator {
+    seen_any: bool,
+    entries: Map<GpuKey, GpuEntry>,
+    retired: Map<str, u64>,
+}
+
+pub fn GpuAccumulator.new() -> GpuAccumulator {
+    GpuAccumulator { seen_any: false, entries: Map.new(), retired: Map.new() }
+}
+
+fn engine_of(k: GpuKey) -> str {
+    match k {
+        .Client { engine, .. } => engine.clone(),
+        .Fallback { engine, .. } => engine.clone(),
+    }
+}
+
+fn add_retired(mut retired: Map<str, u64>, engine: str, delta: u64) {
+    let old = retired.lookup_str(engine) ?? 0
+    retired.insert(engine.clone(), old.saturating_add(delta))
+}
+
+pub fn GpuAccumulator.observe_pass(
+    mut a: GpuAccumulator,
+    pass: Map<GpuKey, u64>,
+    saw_engine_line: bool,
+) {
+    if saw_engine_line {
+        a.seen_any = true
+    }
+    let keys = pass.keys()
+    let present: Set<tm.gpu.GpuKey> = Set.new()
+    let i: u64 = 0
+    while i < keys.len() {
+        let _ = present.insert(keys[i].clone())
+        i += 1
+    }
+    let stale: Vec<tm.gpu.GpuKey> = Vec.new()
+    let existing = a.entries.keys_view()
+    let j: u64 = 0
+    while j < existing.len() {
+        if !present.contains(existing[j]) {
+            stale.push(existing[j].clone())
+        }
+        j += 1
+    }
+    let s: u64 = 0
+    while s < stale.len() {
+        let k = stale[s].clone()
+        let e = a.entries.lookup(k.clone()) ?? GpuEntry { first: 0, last: 0, count: 0 }
+        if e.count >= 2 {
+            add_retired(mut a.retired, engine_of(k), e.last - e.first)
+        }
+        let _ = a.entries.remove(k)
+        s += 1
+    }
+    i = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let value = pass.lookup(key.clone()) ?? 0
+        let current = a.entries.lookup(key.clone())
+        if current is .Some(old) {
+            if value < old.last {
+                if old.count >= 2 {
+                    add_retired(mut a.retired, engine_of(key), old.last - old.first)
+                }
+                a.entries.insert(key, GpuEntry {
+                    first: value,
+                    last: value,
+                    count: 1,
+                })
+            } else {
+                a.entries.insert(key, GpuEntry {
+                    first: old.first,
+                    last: value,
+                    count: old.count.saturating_add(1),
+                })
+            }
+        } else {
+            a.entries.insert(key, GpuEntry { first: value, last: value, count: 1 })
+        }
+        i += 1
+    }
+}
+
+pub fn GpuAccumulator.finish(a: GpuAccumulator) -> Option<tm.report.GpuData> {
+    if !a.seen_any {
+        return .None
+    }
+    let busy: Map<str, u64> = Map.new()
+    let rkeys = a.retired.keys_view()
+    let r: u64 = 0
+    while r < rkeys.len() {
+        let engine = rkeys[r].clone()
+        busy.insert(engine.clone(), a.retired.lookup_str(engine) ?? 0)
+        r += 1
+    }
+    let keys = a.entries.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i].clone()
+        let e = a.entries.lookup(k.clone()) ?? GpuEntry { first: 0, last: 0, count: 0 }
+        if e.count >= 2 {
+            let delta = e.last - e.first
+            let engine = engine_of(k)
+            let old = busy.lookup_str(engine) ?? 0
+            busy.insert(engine, old.saturating_add(delta))
+        }
+        i += 1
+    }
+    .Some(tm.report.GpuData { engine_busy_ns: busy, sampled: true })
+}

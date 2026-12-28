@@ -1,0 +1,59 @@
+namespace tm.cli
+
+@derive(Copy)
+pub enum Format { Text, Json, Csv }
+
+pub struct Options {
+    pub verbose: bool,
+    pub format: Format,
+    pub command: Vec<str>,
+}
+
+pub struct CliError { pub message: str }
+
+pub const USAGE: str = "usage: tm [-v|--verbose] [--format=text|json|csv] [--] <command> [args...]"
+
+pub fn parse_args(args: Vec<str>) -> Options fails { CliError } {
+    let verbose: bool = false
+    let format: Format = .Text
+    let command: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let parsing: bool = true
+    while i < args.len() && parsing {
+        let a = args[i]
+        if a == "--" {
+            i += 1
+            parsing = false
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+            i += 1
+        } else if a == "--format=text" {
+            format = .Text
+            i += 1
+        } else if a == "--format=json" {
+            format = .Json
+            i += 1
+        } else if a == "--format=csv" {
+            format = .Csv
+            i += 1
+        } else if a.starts_with("--format=") {
+            let msg = "invalid format: "
+            msg.push(a["--format=".len()..])
+            fail CliError { message: msg }
+        } else if a.starts_with("-") {
+            let msg = "unknown option: "
+            msg.push(a)
+            fail CliError { message: msg }
+        } else {
+            parsing = false
+        }
+    }
+    while i < args.len() {
+        command.push(args[i].clone())
+        i += 1
+    }
+    if command.len() == 0 {
+        fail CliError { message: "missing command" }
+    }
+    Options { verbose, format, command }
+}

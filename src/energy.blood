@@ -1,0 +1,157 @@
+namespace tm.energy
+
+@derive(Eq, Ord)
+pub struct RaplNode {
+    pub path: str,
+    pub name: str,
+    pub max_uj: u64,
+    pub energy_uj: u64,
+}
+
+pub struct EnergySnapshot {
+    pub nodes: Vec<RaplNode>,
+}
+
+fn digits_only(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn top_level_rapl_dir(dir_name: str) -> bool {
+    let prefix = "intel-rapl:"
+    if !dir_name.starts_with(prefix) {
+        return false
+    }
+    digits_only(dir_name[prefix.len()..])
+}
+
+pub fn is_package_node(dir_name: str, node_name: str) -> bool {
+    if !top_level_rapl_dir(dir_name) {
+        return false
+    }
+    let prefix = "package-"
+    node_name.starts_with(prefix) && node_name.len() > prefix.len()
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    .Some(text)
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let v = std.text.parse_u64(s) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(v)
+}
+
+fn copy_str(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+pub fn delta_joules_uj(start: EnergySnapshot, end: EnergySnapshot) -> Option<u64> {
+    if start.nodes.len() == 0 || start.nodes.len() != end.nodes.len() {
+        return .None
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < start.nodes.len() {
+        let found: bool = false
+        let j: u64 = 0
+        while j < end.nodes.len() {
+            if start.nodes[i].path == end.nodes[j].path {
+                if start.nodes[i].max_uj != end.nodes[j].max_uj {
+                    return .None
+                }
+                let s_energy = start.nodes[i].energy_uj
+                let e_energy = end.nodes[j].energy_uj
+                let delta = if e_energy >= s_energy {
+                    e_energy - s_energy
+                } else {
+                    start.nodes[i].max_uj.saturating_sub(s_energy).saturating_add(e_energy)
+                }
+                total = total.saturating_add(delta)
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            return .None
+        }
+        i += 1
+    }
+    .Some(total)
+}
+
+pub fn read_energy_snapshot() -> Option<EnergySnapshot> needs { std.sys.Fs } {
+    read_energy_snapshot_at("/sys/class/powercap")
+}
+
+pub fn read_energy_snapshot_at(root: str) -> Option<EnergySnapshot> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { kind: _, path: _ } => return .None }
+    let nodes: Vec<RaplNode> = Vec.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        let dir = entries[i].name
+        if top_level_rapl_dir(dir) {
+            let base = "${root}/${dir}"
+            let name_opt = read_text_opt("${base}/name")
+            if name_opt is .Some(raw_name) {
+                let node_name = copy_str(raw_name.trim())
+                if is_package_node(dir, node_name) {
+                    let energy_opt = read_text_opt("${base}/energy_uj")
+                    if energy_opt is .Some(energy_text) {
+                        let max_opt = read_text_opt("${base}/max_energy_range_uj")
+                        if max_opt is .Some(max_text) {
+                            let e_val = parse_u64_opt(energy_text.trim())
+                            let m_val = parse_u64_opt(max_text.trim())
+                            if e_val is .Some(e) {
+                                if m_val is .Some(m) {
+                                    nodes.push(RaplNode {
+                                        path: base,
+                                        name: node_name,
+                                        max_uj: m,
+                                        energy_uj: e,
+                                    })
+                                } else {
+                                    return .None
+                                }
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    } else {
+                        return .None
+                    }
+                }
+            } else {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if nodes.len() == 0 {
+        return .None
+    }
+    nodes.sort()
+    .Some(EnergySnapshot { nodes })
+}

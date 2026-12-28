@@ -1,0 +1,74 @@
+namespace tm.runner_tests
+
+fn fake_ru() -> tm.sys.Rusage {
+    tm.sys.Rusage {
+        utime: tm.sys.Timeval { tv_sec: 1, tv_usec: 500_000 },
+        stime: tm.sys.Timeval { tv_sec: 0, tv_usec: 250_000 },
+        maxrss: 6008,
+        ixrss: 0, idrss: 0, isrss: 0,
+        minflt: 10, majflt: 2, nswap: 5,
+        inblock: 6, oublock: 7,
+        msgsnd: 8, msgrcv: 9,
+        nsignals: 10, nvcsw: 3, nivcsw: 4,
+    }
+}
+
+fn cmd() -> Vec<str> {
+    ["echo", "hi"]
+}
+
+test "wait status decoding" {
+    let (c0, s0) = tm.sys.decode_wait_status(0)
+    assert c0 == 0
+    assert s0.is_none()
+    let (c7, s7) = tm.sys.decode_wait_status(7 << 8)
+    assert c7 == 7
+    assert s7.is_none()
+    let (c11, s11) = tm.sys.decode_wait_status(11)
+    assert c11 == 139
+    assert (s11 ?? 0) == 11
+}
+
+test "exec errno code mapping" {
+    assert tm.runner.exit_code_for_exec_errno(2) == 127
+    assert tm.runner.exit_code_for_exec_errno(13) == 126
+    assert tm.runner.exit_code_for_exec_errno(5) == 1
+}
+
+test "extract rusage report" {
+    let r = tm.runner.extract_rusage(cmd(), 15_470_000, 7 << 8, fake_ru(), 4096)
+    assert r.command.len() == 2
+    assert r.command[0] == "echo"
+    assert r.command[1] == "hi"
+    assert r.exit_status == 7
+    assert r.signal.is_none()
+    assert r.real_ns == 15_470_000
+    assert r.user_ns == 1_500_000_000
+    assert r.sys_ns == 250_000_000
+    assert r.maxrss_kb == 6008
+    assert r.avg_shared_text_kb == 0
+    assert r.avg_unshared_data_kb == 0
+    assert r.avg_stack_kb == 0
+    assert r.avg_total_kb == 0
+    assert r.avg_resident_kb == 0
+    assert r.minor_faults == 10
+    assert r.major_faults == 2
+    assert r.voluntary_switches == 3
+    assert r.involuntary_switches == 4
+    assert r.swaps == 5
+    assert r.fs_in_blocks == 6
+    assert r.fs_out_blocks == 7
+    assert r.msgs_sent == 8
+    assert r.msgs_received == 9
+    assert r.signals == 10
+    assert r.page_size == 4096
+    assert r.instructions.is_none()
+    assert r.instructions_scope.is_none()
+    assert r.runqueue.is_none()
+    assert r.gpu.is_none()
+    assert r.energy.is_none()
+
+    let r2 = tm.runner.extract_rusage(cmd(), 1, 11, fake_ru(), 4096)
+    assert r2.exit_status == 139
+    assert (r2.signal ?? 0) == 11
+}

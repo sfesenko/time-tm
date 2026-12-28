@@ -1,0 +1,167 @@
+namespace tm.energy_tests
+
+fn node(path: str, name: str, max_uj: u64, energy_uj: u64) -> tm.energy.RaplNode {
+    tm.energy.RaplNode { path: path.clone(), name: name.clone(), max_uj, energy_uj }
+}
+
+fn snap(nodes: Vec<tm.energy.RaplNode>) -> tm.energy.EnergySnapshot {
+    tm.energy.EnergySnapshot { nodes: nodes.clone() }
+}
+
+test "rapl package node selection" {
+    assert tm.energy.is_package_node("intel-rapl:0", "package-0")
+    assert tm.energy.is_package_node("intel-rapl:12", "package-12")
+    assert !tm.energy.is_package_node("intel-rapl:0:0", "dram")
+    assert !tm.energy.is_package_node("intel-rapl:0:0", "package-0")
+    assert !tm.energy.is_package_node("intel-rapl:0", "psys")
+    assert !tm.energy.is_package_node("", "")
+    assert !tm.energy.is_package_node("intel-rapl:", "package-0")
+    assert !tm.energy.is_package_node("intel-rapl:x", "package-0")
+    assert !tm.energy.is_package_node("foo:0", "package-0")
+    assert !tm.energy.is_package_node("intel-rapl:0-1", "package-0")
+    assert !tm.energy.is_package_node("intel-rapl:0", "package-")
+}
+
+test "rapl delta normal wrap and packages" {
+    let a = snap([node("intel-rapl:0", "package-0", 100000, 1000)])
+    let b = snap([node("intel-rapl:0", "package-0", 100000, 3500)])
+    assert tm.energy.delta_joules_uj(a, b) == .Some(2500)
+
+    let w1 = snap([node("intel-rapl:0", "package-0", 1000, 900)])
+    let w2 = snap([node("intel-rapl:0", "package-0", 1000, 100)])
+    assert tm.energy.delta_joules_uj(w1, w2) == .Some(200)
+
+    let m1 = snap([
+        node("intel-rapl:0", "package-0", 10000, 100),
+        node("intel-rapl:1", "package-1", 10000, 200),
+    ])
+    let m2 = snap([
+        node("intel-rapl:0", "package-0", 10000, 150),
+        node("intel-rapl:1", "package-1", 10000, 260),
+    ])
+    assert tm.energy.delta_joules_uj(m1, m2) == .Some(110)
+
+    let x1 = snap([
+        node("intel-rapl:0", "package-0", 1000, 900),
+        node("intel-rapl:1", "package-1", 1000, 100),
+    ])
+    let x2 = snap([
+        node("intel-rapl:0", "package-0", 1000, 100),
+        node("intel-rapl:1", "package-1", 1000, 300),
+    ])
+    assert tm.energy.delta_joules_uj(x1, x2) == .Some(400)
+}
+
+test "rapl delta mismatch and zero cases" {
+    let one = snap([node("intel-rapl:0", "package-0", 1000, 100)])
+    let two = snap([
+        node("intel-rapl:0", "package-0", 1000, 100),
+        node("intel-rapl:1", "package-1", 1000, 100),
+    ])
+    assert tm.energy.delta_joules_uj(two, one).is_none()
+    assert tm.energy.delta_joules_uj(one, two).is_none()
+
+    let max_other = snap([node("intel-rapl:0", "package-0", 2000, 100)])
+    assert tm.energy.delta_joules_uj(one, max_other).is_none()
+    assert tm.energy.delta_joules_uj(one, one) == .Some(0)
+
+    let empty = snap(Vec.new())
+    assert tm.energy.delta_joules_uj(empty, empty).is_none()
+    assert tm.energy.delta_joules_uj(empty, one).is_none()
+    assert tm.energy.delta_joules_uj(one, empty).is_none()
+}
+
+fn put_rapl_node(root: str, dir: str, name: str, energy: str, max: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let node_dir = "${root}/${dir}"
+    std.sys.Fs.make_dir_all(node_dir)?
+    std.sys.write_text("${node_dir}/name", name)?
+    std.sys.write_text("${node_dir}/energy_uj", energy)?
+    std.sys.write_text("${node_dir}/max_energy_range_uj", max)?
+}
+
+test "rapl snapshot reads packages excludes subdomains and integrates delta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("tm-rapl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        put_rapl_node(root, "intel-rapl:0", "package-0\n", "1000\n", "100000\n")?
+        put_rapl_node(root, "intel-rapl:1", "package-1\n", "2500\n", "200000\n")?
+        put_rapl_node(root, "intel-rapl:0:0", "dram\n", "999\n", "10000\n")?
+        put_rapl_node(root, "intel-rapl:0:1", "package-0\n", "999\n", "10000\n")?
+        put_rapl_node(root, "intel-rapl:2", "psys\n", "777\n", "10000\n")?
+        let start_opt = tm.energy.read_energy_snapshot_at(root)
+        let start = match start_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert start.nodes.len() == 2
+        assert start.nodes[0].path.ends_with("intel-rapl:0")
+        assert start.nodes[0].name == "package-0"
+        assert start.nodes[0].energy_uj == 1000
+        assert start.nodes[0].max_uj == 100000
+        assert start.nodes[1].path.ends_with("intel-rapl:1")
+        assert start.nodes[1].name == "package-1"
+        assert start.nodes[1].energy_uj == 2500
+        assert start.nodes[1].max_uj == 200000
+
+        std.sys.write_text("${root}/intel-rapl:0/energy_uj", "1500\n")?
+        std.sys.write_text("${root}/intel-rapl:1/energy_uj", "2600\n")?
+        let end_opt = tm.energy.read_energy_snapshot_at(root)
+        let end = match end_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert tm.energy.delta_joules_uj(start, end) == .Some(600)
+    }
+}
+
+test "rapl snapshot missing malformed or empty returns none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("tm-rapl-bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        assert tm.energy.read_energy_snapshot_at("${root}/absent").is_none()
+
+        let empty_dir = "${root}/empty"
+        std.sys.Fs.make_dir_all(empty_dir)?
+        assert tm.energy.read_energy_snapshot_at(empty_dir).is_none()
+
+        let sub_only = "${root}/subonly"
+        put_rapl_node(sub_only, "intel-rapl:0:0", "dram\n", "100\n", "1000\n")?
+        put_rapl_node(sub_only, "intel-rapl:0", "psys\n", "100\n", "1000\n")?
+        assert tm.energy.read_energy_snapshot_at(sub_only).is_none()
+
+        let missing_energy = "${root}/missing-energy"
+        std.sys.Fs.make_dir_all("${missing_energy}/intel-rapl:0")?
+        std.sys.write_text("${missing_energy}/intel-rapl:0/name", "package-0\n")?
+        std.sys.write_text("${missing_energy}/intel-rapl:0/max_energy_range_uj", "1000\n")?
+        assert tm.energy.read_energy_snapshot_at(missing_energy).is_none()
+
+        let missing_max = "${root}/missing-max"
+        std.sys.Fs.make_dir_all("${missing_max}/intel-rapl:0")?
+        std.sys.write_text("${missing_max}/intel-rapl:0/name", "package-0\n")?
+        std.sys.write_text("${missing_max}/intel-rapl:0/energy_uj", "100\n")?
+        assert tm.energy.read_energy_snapshot_at(missing_max).is_none()
+
+        let missing_name = "${root}/missing-name"
+        std.sys.Fs.make_dir_all("${missing_name}/intel-rapl:0")?
+        std.sys.write_text("${missing_name}/intel-rapl:0/energy_uj", "100\n")?
+        std.sys.write_text("${missing_name}/intel-rapl:0/max_energy_range_uj", "1000\n")?
+        assert tm.energy.read_energy_snapshot_at(missing_name).is_none()
+
+        let bad_energy = "${root}/bad-energy"
+        put_rapl_node(bad_energy, "intel-rapl:0", "package-0\n", "abc\n", "1000\n")?
+        assert tm.energy.read_energy_snapshot_at(bad_energy).is_none()
+
+        let bad_max = "${root}/bad-max"
+        put_rapl_node(bad_max, "intel-rapl:0", "package-0\n", "100\n", "nope\n")?
+        assert tm.energy.read_energy_snapshot_at(bad_max).is_none()
+    }
+}

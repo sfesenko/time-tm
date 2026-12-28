@@ -1,0 +1,20 @@
+namespace tm.report_tests
+
+test "cpu percent integer hundredths" {
+    assert tm.report.cpu_percent_hundredths(13_370_000, 2_080_000, 15_470_000) == 9987
+    assert tm.report.cpu_percent_hundredths(1, 0, 20000) == 1
+    assert tm.report.cpu_percent_hundredths(1, 0, 20001) == 0
+    assert tm.report.cpu_percent_hundredths(0, 0, 0) == 0
+    assert tm.report.cpu_percent_hundredths(std.u64.MAX - 10, 0, std.u64.MAX) == 10000
+}
+
+test "cpu percent text and joules text" {
+    assert tm.report.format_cpu_percent(0) == "0.00"
+    assert tm.report.format_cpu_percent(9987) == "99.87"
+    assert tm.report.format_cpu_percent(10000) == "100.00"
+    assert tm.report.format_joules(0) == "0"
+    assert tm.report.format_joules(1) == "0.000001"
+    assert tm.report.format_joules(1000000) == "1"
+    assert tm.report.format_joules(500000) == "0.5"
+    assert tm.report.format_joules(1234567) == "1.234567"
+}

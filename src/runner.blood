@@ -1,0 +1,206 @@
+namespace tm.runner
+
+pub enum RunError {
+    ExecFailed { command: str, errno: i32 },
+    Wrapper { message: str },
+}
+
+fn zero_rusage() -> tm.sys.Rusage {
+    tm.sys.Rusage {
+        utime: tm.sys.Timeval { tv_sec: 0, tv_usec: 0 },
+        stime: tm.sys.Timeval { tv_sec: 0, tv_usec: 0 },
+        maxrss: 0, ixrss: 0, idrss: 0, isrss: 0,
+        minflt: 0, majflt: 0, nswap: 0,
+        inblock: 0, oublock: 0, msgsnd: 0, msgrcv: 0,
+        nsignals: 0, nvcsw: 0, nivcsw: 0,
+    }
+}
+
+fn nonneg(v: i64) -> u64 {
+    if v > 0 { v.to_u64() } else { 0 }
+}
+
+fn timeval_ns(tv: tm.sys.Timeval) -> u64 {
+    let sec_ns = nonneg(tv.tv_sec).saturating_mul(1_000_000_000)
+    let usec_ns = nonneg(tv.tv_usec).saturating_mul(1_000)
+    sec_ns.saturating_add(usec_ns)
+}
+
+pub fn exit_code_for_exec_errno(errno: i32) -> u8 {
+    if errno == std.os.ENOENT {
+        127
+    } else if errno == std.os.EACCES {
+        126
+    } else {
+        1
+    }
+}
+
+pub fn extract_rusage(
+    command: Vec<str>,
+    real_ns: u64,
+    status: i32,
+    ru: tm.sys.Rusage,
+    page_size: u64,
+) -> tm.report.Report {
+    let (exit_status, signal) = tm.sys.decode_wait_status(status)
+    let ix = nonneg(ru.ixrss)
+    let id = nonneg(ru.idrss)
+    let is = nonneg(ru.isrss)
+    tm.report.Report {
+        command: command.clone(),
+        exit_status,
+        signal,
+        real_ns,
+        user_ns: timeval_ns(ru.utime),
+        sys_ns: timeval_ns(ru.stime),
+        maxrss_kb: nonneg(ru.maxrss),
+        avg_shared_text_kb: ix,
+        avg_unshared_data_kb: id,
+        avg_stack_kb: is,
+        avg_total_kb: ix.saturating_add(id).saturating_add(is),
+        avg_resident_kb: id.saturating_add(is),
+        minor_faults: nonneg(ru.minflt),
+        major_faults: nonneg(ru.majflt),
+        voluntary_switches: nonneg(ru.nvcsw),
+        involuntary_switches: nonneg(ru.nivcsw),
+        swaps: nonneg(ru.nswap),
+        fs_in_blocks: nonneg(ru.inblock),
+        fs_out_blocks: nonneg(ru.oublock),
+        msgs_sent: nonneg(ru.msgsnd),
+        msgs_received: nonneg(ru.msgrcv),
+        signals: nonneg(ru.nsignals),
+        page_size,
+        instructions: .None,
+        instructions_scope: .None,
+        runqueue: .None,
+        gpu: .None,
+        energy: .None,
+    }
+}
+
+fn errno_text(errno: i32) -> str {
+    std.os.Errno.message(std.os.Errno { code: errno })
+}
+
+pub fn execute(command: Vec<str>) -> tm.report.Report needs { tm.sys.Sys, std.sys.Fs } fails { RunError } {
+    let sp = tm.sys.spawn_held(command) catch { e => {
+        let msg = "spawn failed: "
+        msg.push(errno_text(e.errno))
+        fail .Wrapper { message: msg }
+    } }
+
+    let sampler = tm.proc.Sampler.new(sp.pid)
+    let counter = tm.perf.open_instructions(sp.pid)
+    let energy_start = tm.energy.read_energy_snapshot()
+    let start_ns = std.perf.now_ns()
+    tm.sys.release_child(sp.sync_write)
+    let check = tm.sys.check_exec(sp.err_read)
+    match check {
+        .Executed => {}
+        .Failed { errno: e } => {
+            let ru_fail = zero_rusage()
+            let _ = tm.sys.reap_blocking(sp.pid, mut ru_fail) catch { tm.sys.SysError { errno: _ } => 0 }
+            tm.sys.close_quiet(sp.err_read)
+            tm.sys.close_quiet(sp.sig_fd)
+            if counter is .Some(c) {
+                tm.perf.close_counter(c)
+            }
+            fail .ExecFailed { command: command[0].clone(), errno: e }
+        }
+    }
+    tm.sys.close_quiet(sp.err_read)
+
+    let ru = zero_rusage()
+    let status: i32 = 0
+    let done: bool = false
+    let first = tm.sys.reap_nonblocking(sp.pid, mut ru)
+    match first {
+        .Exited { status: st } => {
+            status = st
+            done = true
+        }
+        .Failed { errno: e } => {
+            tm.sys.close_quiet(sp.sig_fd)
+            if counter is .Some(c) {
+                tm.perf.close_counter(c)
+            }
+            fail .Wrapper { message: errno_text(e) }
+        }
+        .Running => {
+            sampler.sample()
+        }
+    }
+
+    while !done {
+        match tm.sys.reap_nonblocking(sp.pid, mut ru) {
+            .Exited { status: st } => {
+                status = st
+                done = true
+            }
+            .Failed { errno: e } => {
+                tm.sys.close_quiet(sp.sig_fd)
+                if counter is .Some(c) {
+                    tm.perf.close_counter(c)
+                }
+                fail .Wrapper { message: errno_text(e) }
+            }
+            .Running => {
+                match tm.sys.poll_signal_fd(sp.sig_fd, 3) {
+                    .Readable => {
+                        let sigs = tm.sys.drain_signals(sp.sig_fd)
+                        let k: u64 = 0
+                        while k < sigs.len() {
+                            let sig = sigs[k]
+                            if sig == 2 || sig == 15 {
+                                tm.sys.forward_signal(sp.pid, sig)
+                            }
+                            k += 1
+                        }
+                    }
+                    .Timeout => {
+                        sampler.sample()
+                    }
+                    .Interrupted => {
+                        tm.sys.sleep_ms(1)
+                    }
+                    .Failed => {
+                        tm.sys.sleep_ms(10)
+                    }
+                }
+            }
+        }
+    }
+
+    let end_ns = std.perf.now_ns()
+    let real_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0 }
+    let energy: Option<tm.report.EnergyData> = .None
+    if energy_start is .Some(start_snap) {
+        let end_snap = tm.energy.read_energy_snapshot()
+        if end_snap is .Some(end_snapshot) {
+            let delta = tm.energy.delta_joules_uj(start_snap, end_snapshot)
+            if delta is .Some(uj) {
+                energy = .Some(tm.report.EnergyData { pkg_joules_uj: uj, scope: "package" })
+            }
+        }
+    }
+    let sampled = sampler.finish()
+    let instructions: Option<u64> = .None
+    let scope: Option<str> = .None
+    if counter is .Some(c) {
+        let got = tm.perf.read_instructions(c.fd)
+        if got is .Some(v) {
+            instructions = .Some(v)
+            scope = .Some(tm.perf.scope_name(c.scope))
+        }
+        tm.perf.close_counter(c)
+    }
+    tm.sys.close_quiet(sp.sig_fd)
+    let report = extract_rusage(command, real_ns, status, ru, tm.sys.page_size())
+    report.instructions = instructions
+    report.instructions_scope = scope
+    report.runqueue = sampled.runqueue
+    report.gpu = sampled.gpu
+    report.energy = energy
+    report
+}

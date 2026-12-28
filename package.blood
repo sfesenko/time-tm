@@ -1,0 +1,12 @@
+Package {
+    name: "tm"
+    version: "0.1.0"
+    entry: "tm.main"
+    ffi: Ffi {
+        symbols: [
+            "fork", "execvp", "wait4", "kill", "signalfd", "poll", "pipe2",
+            "read", "write", "close", "_exit", "sigprocmask", "sigtimedwait",
+            "sysconf", "readlink", "syscall", "getpid", "signal", "uname",
+        ]
+    }
+}

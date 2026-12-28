@@ -1,0 +1,116 @@
+namespace tm.runqueue_tests
+
+fn key(pid: i32, tid: i32, starttime: u64) -> tm.runqueue.ThreadKey {
+    tm.runqueue.ThreadKey { pid, tid, starttime }
+}
+
+test "parse proc stat" {
+    let a = tm.runqueue.parse_proc_stat("123 (a b) S 45 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 1234567 0")
+    assert a.is_some()
+    let st = a ?? tm.runqueue.ProcStat { pid: 0, ppid: 0, starttime: 0 }
+    assert st.pid == 123
+    assert st.ppid == 45
+    assert st.starttime == 1234567
+
+    let b = tm.runqueue.parse_proc_stat("456 (x) y z) R 7 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 987654321 0")
+    assert b.is_some()
+    let sb = b ?? tm.runqueue.ProcStat { pid: 0, ppid: 0, starttime: 0 }
+    assert sb.pid == 456
+    assert sb.ppid == 7
+    assert sb.starttime == 987654321
+
+    assert tm.runqueue.parse_proc_stat("").is_none()
+    assert tm.runqueue.parse_proc_stat("no parens here").is_none()
+    assert tm.runqueue.parse_proc_stat("123 (abc) S").is_none()
+    assert tm.runqueue.parse_proc_stat("123 (abc) S bad 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18").is_none()
+    assert tm.runqueue.parse_proc_stat("123 (abc) S 45 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 xyz 0").is_none()
+}
+
+test "parse schedstat wait" {
+    assert tm.runqueue.parse_schedstat_wait("100 250 3\n") == .Some(250)
+    assert tm.runqueue.parse_schedstat_wait("100").is_none()
+    assert tm.runqueue.parse_schedstat_wait("100 x 3").is_none()
+    assert tm.runqueue.parse_schedstat_wait("").is_none()
+}
+
+test "runqueue accumulator" {
+    let k = key(1, 2, 100)
+    let acc = tm.runqueue.RunqueueAccumulator.new()
+    acc.observe(k, 500)
+    assert acc.finish().is_none()
+    acc.observe(k, 500)
+    match acc.finish() {
+        .Some(q) => {
+            assert q.sampled
+            assert q.wait_ns == 0
+        }
+        .None => assert false
+    }
+
+    let acc2 = tm.runqueue.RunqueueAccumulator.new()
+    acc2.observe(k, 100)
+    acc2.observe(k, 140)
+    match acc2.finish() {
+        .Some(q) => {
+            assert q.sampled
+            assert q.wait_ns == 40
+        }
+        .None => assert false
+    }
+}
+
+test "runqueue accumulator multiple threads and reuse" {
+    let acc = tm.runqueue.RunqueueAccumulator.new()
+    let a = key(1, 1, 10)
+    let b = key(1, 2, 11)
+    acc.observe(a, 10)
+    acc.observe(b, 5)
+    acc.observe(a, 50)
+    acc.observe(b, 25)
+    match acc.finish() {
+        .Some(q) => assert q.wait_ns == 60,
+        .None => assert false,
+    }
+
+    let acc2 = tm.runqueue.RunqueueAccumulator.new()
+    let old = key(2, 2, 100)
+    let new = key(2, 2, 200)
+    acc2.observe(old, 0)
+    acc2.observe(new, 100)
+    acc2.observe(old, 30)
+    acc2.observe(new, 110)
+    match acc2.finish() {
+        .Some(q) => assert q.wait_ns == 40,
+        .None => assert false,
+    }
+}
+
+test "runqueue accumulator decreasing resets" {
+    let k = key(3, 3, 50)
+    let acc = tm.runqueue.RunqueueAccumulator.new()
+    acc.observe(k, 100)
+    acc.observe(k, 40)
+    assert acc.finish().is_none()
+    acc.observe(k, 80)
+    match acc.finish() {
+        .Some(q) => assert q.wait_ns == 40,
+        .None => assert false,
+    }
+
+    let acc2 = tm.runqueue.RunqueueAccumulator.new()
+    acc2.observe(k, 100)
+    acc2.observe(k, 140)
+    acc2.observe(k, 10)
+    acc2.observe(k, 25)
+    match acc2.finish() {
+        .Some(q) => assert q.wait_ns == 15,
+        .None => assert false,
+    }
+}
+
+test "sampler finish empty" {
+    let s = tm.proc.Sampler.new(12345)
+    let out = s.finish()
+    assert out.runqueue.is_none()
+    assert out.gpu.is_none()
+}

@@ -1,0 +1,66 @@
+namespace tm.cli_tests
+
+fn parse_ok(args: Vec<str>) -> bool {
+    let opts = tm.cli.parse_args(args) catch { tm.cli.CliError { message: _ } => return false }
+    let _ = opts
+    true
+}
+
+fn parse_err(args: Vec<str>) -> str {
+    let opts = tm.cli.parse_args(args) catch { e => return e.message }
+    let _ = opts
+    ""
+}
+
+test "cli empty and missing command fail" {
+    assert !parse_ok([])
+    assert parse_err([]).len() > 0
+    assert !parse_ok(["--"])
+    assert parse_err(["--"]).len() > 0
+    assert !parse_ok(["-v"])
+}
+
+test "cli verbose and command args" {
+    let opts = tm.cli.parse_args(["-v", "echo", "-n", "x"])?
+    assert opts.verbose
+    assert opts.format is .Text
+    assert opts.command.len() == 3
+    assert opts.command[0] == "echo"
+    assert opts.command[1] == "-n"
+    assert opts.command[2] == "x"
+}
+
+test "cli format and double dash" {
+    let opts = tm.cli.parse_args(["--format=json", "--", "-x", "a"])?
+    assert !opts.verbose
+    assert opts.format is .Json
+    assert opts.command.len() == 2
+    assert opts.command[0] == "-x"
+    assert opts.command[1] == "a"
+}
+
+test "cli flags after command are args" {
+    let opts = tm.cli.parse_args(["echo", "--format=json", "-v"])?
+    assert !opts.verbose
+    assert opts.format is .Text
+    assert opts.command.len() == 3
+    assert opts.command[0] == "echo"
+    assert opts.command[1] == "--format=json"
+    assert opts.command[2] == "-v"
+}
+
+test "cli invalid options fail" {
+    assert !parse_ok(["--format=xml", "echo"])
+    assert parse_err(["--format=xml", "echo"]).len() > 0
+    assert !parse_ok(["--bogus", "echo"])
+    assert parse_err(["--bogus", "echo"]).len() > 0
+    assert !parse_ok(["--format", "echo"])
+}
+
+test "cli last format wins" {
+    let opts = tm.cli.parse_args(["--format=json", "--format=csv", "echo"])?
+    assert opts.format is .Csv
+    let opts2 = tm.cli.parse_args(["--format=csv", "--format=text", "echo"])?
+    assert opts2.format is .Text
+    assert tm.cli.USAGE.starts_with("usage: tm ")
+}

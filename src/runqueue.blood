@@ -1,0 +1,134 @@
+namespace tm.runqueue
+
+@derive(Copy)
+pub struct ProcStat {
+    pub pid: i32,
+    pub ppid: i32,
+    pub starttime: u64,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ThreadKey {
+    pub pid: i32,
+    pub tid: i32,
+    pub starttime: u64,
+}
+
+@derive(Copy)
+struct Entry {
+    first: u64,
+    last: u64,
+    count: u64,
+}
+
+pub fn parse_proc_stat(text: str) -> Option<ProcStat> {
+    let close = text.rfind(")") catch { std.NotFound {} => return .None }
+    let sp = text.find(" ") catch { std.NotFound {} => return .None }
+    if sp >= close {
+        return .None
+    }
+    let pid = std.text.parse_i64(text[0..sp]) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if pid <= 0 || pid > 2_147_483_647 {
+        return .None
+    }
+    if close + 1 >= text.len() {
+        return .None
+    }
+    let rest = text[close + 1..].trim()
+    if rest.len() == 0 {
+        return .None
+    }
+    let fields = rest.split(" ")
+    if fields.len() < 20 {
+        return .None
+    }
+    let ppid = std.text.parse_i64(fields[1]) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if ppid < 0 || ppid > 2_147_483_647 {
+        return .None
+    }
+    let starttime = std.text.parse_u64(fields[19]) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(ProcStat { pid: pid.to_i32(), ppid: ppid.to_i32(), starttime })
+}
+
+pub fn parse_schedstat_wait(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let fields = trimmed.split(" ")
+    if fields.len() < 2 {
+        return .None
+    }
+    let wait_ns = std.text.parse_u64(fields[1]) catch {
+        std.Malformed { at: _ } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(wait_ns)
+}
+
+pub struct RunqueueAccumulator {
+    entries: Map<ThreadKey, Entry>,
+}
+
+pub fn RunqueueAccumulator.new() -> RunqueueAccumulator {
+    RunqueueAccumulator { entries: Map.new() }
+}
+
+pub fn RunqueueAccumulator.observe(
+    mut a: RunqueueAccumulator,
+    key: ThreadKey,
+    cumulative_wait_ns: u64,
+) {
+    let current = a.entries.lookup(key)
+    if current is .Some(old) {
+        if cumulative_wait_ns < old.last {
+            a.entries.insert(key, Entry {
+                first: cumulative_wait_ns,
+                last: cumulative_wait_ns,
+                count: 1,
+            })
+        } else {
+            a.entries.insert(key, Entry {
+                first: old.first,
+                last: cumulative_wait_ns,
+                count: old.count.saturating_add(1),
+            })
+        }
+    } else {
+        a.entries.insert(key, Entry {
+            first: cumulative_wait_ns,
+            last: cumulative_wait_ns,
+            count: 1,
+        })
+    }
+}
+
+pub fn RunqueueAccumulator.finish(a: RunqueueAccumulator) -> Option<tm.report.RunqueueData> {
+    let keys = a.entries.keys_view()
+    let total: u64 = 0
+    let any: bool = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let e = a.entries.lookup(k) ?? Entry { first: 0, last: 0, count: 0 }
+        if e.count >= 2 {
+            any = true
+            total = total.saturating_add(e.last - e.first)
+        }
+        i += 1
+    }
+    if any {
+        .Some(tm.report.RunqueueData { wait_ns: total, sampled: true })
+    } else {
+        .None
+    }
+}
