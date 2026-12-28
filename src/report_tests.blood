@@ -8,6 +8,22 @@ test "cpu percent integer hundredths" {
     assert tm.report.cpu_percent_hundredths(std.u64.MAX - 10, 0, std.u64.MAX) == 10000
 }
 
+test "totals saturate and require both instruction counters" {
+    assert tm.report.cpu_all_ns(2, 3) == 5
+    assert tm.report.cpu_all_ns(std.u64.MAX, 1) == std.u64.MAX
+    match tm.report.instructions_all(.Some(5), .Some(7)) {
+        .Some(v) => assert v == 12
+        .None => assert false
+    }
+    match tm.report.instructions_all(.Some(std.u64.MAX), .Some(2)) {
+        .Some(v) => assert v == std.u64.MAX
+        .None => assert false
+    }
+    assert tm.report.instructions_all(.Some(5), .None).is_none()
+    assert tm.report.instructions_all(.None, .Some(7)).is_none()
+    assert tm.report.instructions_all(.None, .None).is_none()
+}
+
 test "cpu percent text and joules text" {
     assert tm.report.format_cpu_percent(0) == "0.00"
     assert tm.report.format_cpu_percent(9987) == "99.87"

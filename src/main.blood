@@ -29,13 +29,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         let text = match opts.format {
             .Text => {
                 if opts.verbose {
-                    tm.format.verbose_text(report)
+                    tm.format.verbose_text(report, opts.show_all)
                 } else {
-                    tm.format.report_text(report)
+                    tm.format.report_text(report, opts.show_all)
                 }
             }
-            .Json => tm.format.json_text(report),
-            .Csv => tm.format.csv_text(report),
+            .Json => tm.format.json_text(report, opts.show_all),
+            .Csv => tm.format.csv_text(report, opts.show_all),
         }
         std.sys.Stdio.eprintln(text)
         report.exit_status.to_u8()

@@ -36,6 +36,19 @@ pub struct Report {
     pub energy: Option<EnergyData>,
 }
 
+pub fn cpu_all_ns(user_ns: u64, sys_ns: u64) -> u64 {
+    user_ns.saturating_add(sys_ns)
+}
+
+pub fn instructions_all(user: Option<u64>, kernel: Option<u64>) -> Option<u64> {
+    if user is .Some(u) {
+        if kernel is .Some(k) {
+            return .Some(u.saturating_add(k))
+        }
+    }
+    .None
+}
+
 pub fn cpu_percent_hundredths(user_ns: u64, sys_ns: u64, real_ns: u64) -> u64 {
     if real_ns == 0 {
         return 0
